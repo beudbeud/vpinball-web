@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use image::RgbaImage;
 use vpw_math::Vec2;
 use vpw_presentation::ScorePanel;
-use vpw_render::{DeviceOptions, TableRenderer};
+use vpw_render::TableRenderer;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -16,27 +16,20 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
-use vpw_render::prepared::{PictureLayout, PictureStore};
-
-use crate::files::{Folders, RomFiles};
+use crate::files::Folders;
 use crate::gamepad::{Gamepads, PadEvent};
 use crate::lit_backglass::LitBackglass;
-use crate::loading::{self, ReadTable};
-use crate::memory;
 use crate::options::{Options, Placement};
-use crate::performance::Profile;
 use crate::picture_window::{Picture, PictureWindow};
 use crate::placement::{place, screen, screens};
 use crate::player::{Player, Request};
-use crate::pup;
 use crate::rotation::Rotation;
+use crate::session::{self, Loading};
 use crate::settings::Settings;
 use crate::video::{PixelOrder, Video};
 
 /// How often menus and gamepads are looked at while no game is running.
 const IDLE_INTERVAL: Duration = Duration::from_millis(15);
-/// What prepared textures may take on disk: a handful of large tables.
-const PICTURE_CACHE_BYTES: u64 = 4 << 30;
 const DMD_INTERVAL: Duration = Duration::from_millis(33);
 const BACKGLASS_INTERVAL: Duration = Duration::from_millis(33);
 /// The shape of a score display, and the smallest size it is drawn at.
@@ -64,7 +57,7 @@ struct MainWindow {
     window: Arc<Window>,
     rotation: Rotation,
     player: Player,
-    loading: Option<Receiver<Result<ReadTable, String>>>,
+    loading: Option<Loading>,
     cursor: Vec2,
     dragging: bool,
     modifiers: ModifiersState,
@@ -123,55 +116,26 @@ impl App {
         let window = Arc::new(window);
         let rotation = options.rotation.unwrap_or_default();
         let size = rotation.picture_size(window.inner_size().into());
-        // The window is a texture as well, and may grow to fill any screen.
-        let largest_picture = memory::texture_cap(options.max_texture);
+        // The window may grow to fill any screen.
         let largest_screen = screens(event_loop)
             .into_iter()
             .map(|screen| screen.size().width.max(screen.size().height))
             .max();
-        let profile = self
-            .settings
-            .as_ref()
-            .map_or_else(Profile::detect, |settings| settings.profile);
-        log::info!("picture profile: {profile:?}");
-        let compressed_pictures = options
-            .compress_textures
-            .unwrap_or(profile.compressed_pictures());
-        let renderer = pollster::block_on(TableRenderer::with_options(
-            window.clone(),
-            size.0,
-            size.1,
-            DeviceOptions {
-                quarter_turns: rotation.quarters,
-                depth_first: true,
-                compressed_pictures,
-                small_memory_blocks: true,
-                texture_cap: Some(largest_picture.max(largest_screen.unwrap_or(0))),
-                multisampling: profile.multisampling(),
-                adaptive_sync: profile.adaptive_sync(),
+        let settings = self.settings.take().ok_or("the windows are already open")?;
+        let (mut player, loading) = session::prepare(
+            options,
+            settings,
+            self.folders.clone(),
+            largest_screen.unwrap_or(0),
+            |device| {
+                pollster::block_on(TableRenderer::with_options(
+                    window.clone(),
+                    size.0,
+                    size.1,
+                    device,
+                ))
             },
-        ))
-        .map_err(|error| error.to_string())?;
-
-        let layout = PictureLayout {
-            compression: renderer.picture_compression(),
-            smaller_copies: options.mipmaps,
-        };
-        log::info!("picture layout: {layout:?}");
-
-        let folders = self.folders.clone();
-        let mut settings = self.settings.take().ok_or("the windows are already open")?;
-        if let Some(view) = &options.view {
-            settings.values["camera"] = view.as_str().into();
-        }
-        let roms = RomFiles::new(&options.table, options.rom.as_deref(), folders.clone());
-        let pup_libraries = if options.without_pup {
-            Vec::new()
-        } else {
-            pup::libraries(&options.table, &folders.data)
-        };
-        let picture_folder = folders.cache.join("pictures");
-        let mut player = Player::new(renderer, settings, folders, options.table.clone(), roms);
+        )?;
         player.show_loading(
             rotation.picture_extent(logical_size(&window)),
             options.fullscreen,
@@ -181,18 +145,7 @@ impl App {
             window,
             rotation,
             player,
-            loading: Some(loading::read(
-                options.table.clone(),
-                options.backglass.is_some(),
-                pup_libraries,
-                PictureStore {
-                    folder: picture_folder,
-                    largest_side: largest_picture,
-                    layout,
-                    memory_budget: memory::decoding_budget(),
-                    disk_budget: PICTURE_CACHE_BYTES,
-                },
-            )),
+            loading: Some(loading),
             cursor: Vec2::ZERO,
             dragging: false,
             modifiers: ModifiersState::empty(),

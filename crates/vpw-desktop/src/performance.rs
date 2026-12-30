@@ -27,18 +27,30 @@ impl Profile {
         }
     }
 
-    /// The same choices as the Raspberry Pi profile of Recalbox makes for
-    /// Visual Pinball: three quarters of the resolution, no ambient occlusion,
-    /// no live reflections and no bloom. Traced light and shadows cost a pass
+    /// The full resolution, and otherwise the same choices as the Raspberry Pi
+    /// profile of Recalbox makes for Visual Pinball: no ambient occlusion, no
+    /// live reflections and no bloom. Traced light and shadows cost a pass
     /// as well.
     pub fn graphics(self) -> Graphics {
         match self {
             Self::Standard => Graphics::HIGH,
             Self::RaspberryPi => Graphics {
-                resolution: 75,
+                resolution: 100,
                 ..Graphics::LOW
             },
         }
+    }
+
+    /// Whether the fixed parts of the table are drawn once and kept, which is
+    /// how Visual Pinball holds its frame rate there.
+    pub fn flat(self) -> bool {
+        self == Self::RaspberryPi
+    }
+
+    /// Whether slow frames lower the resolution. A change of resolution makes
+    /// the flat renderer start over, which is slower still.
+    pub fn adaptive_resolution(self) -> bool {
+        self == Self::Standard
     }
 
     pub fn multisampling(self) -> bool {
@@ -48,6 +60,25 @@ impl Profile {
     /// Its GPU shares a small and slow memory with everything else.
     pub fn compressed_pictures(self) -> bool {
         self == Self::RaspberryPi
+    }
+
+    /// Without multisampling, artwork drawn small crawls and looks jagged.
+    pub fn mipmaps(self) -> bool {
+        self == Self::RaspberryPi
+    }
+
+    /// Every pixel is written to that memory and read back.
+    pub fn compact_color(self) -> bool {
+        self == Self::RaspberryPi
+    }
+
+    /// The widest a video plays on the head of the machine, in pixels. The
+    /// score panel shows it about 530 wide on a 1920x1080 screen.
+    pub fn head_video_width(self) -> u32 {
+        match self {
+            Self::Standard => vpw_table::backglass::ART_WIDTH,
+            Self::RaspberryPi => 528,
+        }
     }
 
     /// Shows a late frame at once rather than at the next refresh, which would

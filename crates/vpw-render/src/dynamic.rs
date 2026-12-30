@@ -494,6 +494,28 @@ impl DynamicParts {
         &self.vertices
     }
 
+    /// What a solid piece of the table looks like, or `None` when it is not
+    /// drawn or can be seen through.
+    pub(crate) fn looks(&self, index: usize) -> Option<crate::flat::Looks> {
+        let part = &self.parts[index];
+        let solid = part.visible && !part.transparent && part.layer.is_none();
+        (solid && part.index_count != 0).then_some((part.written, part.image_revision))
+    }
+
+    /// The box in the world around one piece.
+    pub(crate) fn drawn_box(&self, index: usize) -> (Vec3, Vec3) {
+        let part = &self.parts[index];
+        crate::flat::moved_box(part.bounds, part.written)
+    }
+
+    /// Boxes in the world around the pieces and balls that are drawn.
+    pub(crate) fn drawn_boxes(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.parts
+            .iter()
+            .filter(|part| part.visible && part.index_count != 0)
+            .map(|part| crate::flat::moved_box(part.bounds, part.written))
+    }
+
     pub(crate) fn reflected_parts(
         &self,
     ) -> impl Iterator<Item = ((Vec3, Vec3), Option<(Mat4, u32)>)> + '_ {

@@ -58,6 +58,8 @@ fn pictures_shrink_in_proportion_and_never_grow() {
     assert_eq!(shrunk_size(8192, 4096, 2048), (2048, 1024));
     assert_eq!(shrunk_size(704, 8192, 2048), (176, 2048));
     assert_eq!(shrunk_size(100, 50, 2048), (100, 50));
+    assert_eq!(shrunk_size(1024, 2371, 2048), (1024, 2371));
+    assert_eq!(shrunk_size(2048, 3000, 2048), (1398, 2048));
 }
 
 #[test]
@@ -179,10 +181,10 @@ fn compressed_pictures_keep_their_colors_on_every_level() {
             stored.format.bytes(size, stored.levels)
         );
         let decoded = match stored.format {
-            StoredFormat::Bc1 => ctt_etcpak::decode::decode_bc1(&stored.bytes, width, height),
+            StoredFormat::Bc1 => decode_bc1(&stored.bytes, size),
             StoredFormat::Bc3 => ctt_etcpak::decode::decode_bc3(&stored.bytes, width, height),
-            StoredFormat::Etc2Rgb => blue_first(&stored.bytes, size, false),
-            StoredFormat::Etc2Rgba => blue_first(&stored.bytes, size, true),
+            StoredFormat::Etc2Rgb => ctt_etcpak::decode::decode_rgb(&stored.bytes, width, height),
+            StoredFormat::Etc2Rgba => ctt_etcpak::decode::decode_rgba(&stored.bytes, width, height),
             other => panic!("{other:?} is not compressed"),
         };
         for (got, wanted) in decoded
@@ -200,18 +202,17 @@ fn compressed_pictures_keep_their_colors_on_every_level() {
     }
 }
 
-fn blue_first(blocks: &[u8], (width, height): (u32, u32), translucent: bool) -> Vec<u8> {
-    let mut texels = if translucent {
-        ctt_etcpak::decode::decode_rgba(blocks, width, height)
-    } else {
-        ctt_etcpak::decode::decode_rgb(blocks, width, height)
-    };
-    texels
-        .as_chunks_mut::<4>()
+/// The library's own BC1 decoder leaves rows out. A BC3 block is the same one
+/// after eight bytes of alpha.
+fn decode_bc1(blocks: &[u8], (width, height): (u32, u32)) -> Vec<u8> {
+    let opaque = [255, 255, 0, 0, 0, 0, 0, 0];
+    let with_alpha: Vec<u8> = blocks
+        .as_chunks::<8>()
         .0
-        .iter_mut()
-        .for_each(|texel| texel.swap(0, 2));
-    texels
+        .iter()
+        .flat_map(|block| [opaque, *block].concat())
+        .collect();
+    ctt_etcpak::decode::decode_bc3(&with_alpha, width, height)
 }
 
 #[test]

@@ -37,6 +37,7 @@ pub mod ui;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod offscreen;
+mod tone_mapping;
 mod turned;
 
 pub use turned::turned_size;
@@ -72,6 +73,9 @@ pub struct DeviceOptions {
     /// Reserves GPU memory in smaller pieces, of which less stays unused. Only
     /// native devices reserve any themselves.
     pub small_memory_blocks: bool,
+    /// Draws into half the bytes per pixel, where the device can, for a GPU
+    /// that waits for its memory. Colors are a little coarser.
+    pub compact_color: bool,
 }
 
 impl Default for DeviceOptions {
@@ -84,6 +88,7 @@ impl Default for DeviceOptions {
             depth_first: false,
             compressed_pictures: false,
             small_memory_blocks: false,
+            compact_color: false,
         }
     }
 }
@@ -191,10 +196,25 @@ impl GpuContext {
             .create_surface(target)
             .map_err(|e| GpuInitError::Surface(e.to_string()))?;
 
+        Self::on_surface(instance, surface, width, height, options).await
+    }
+
+    /// The same, on a surface the host made itself, such as a whole screen
+    /// without a window system.
+    pub async fn on_surface(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+        options: DeviceOptions,
+    ) -> Result<Self, GpuInitError> {
         // Request optional features only where advertised. If the browser rejects
         // one, retry with a fresh adapter (WebGPU adapters
         // can only grant one device).
         let mut optional = wgpu::Features::TIMESTAMP_QUERY;
+        if options.compact_color {
+            optional |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+        }
         if options.compressed_pictures {
             optional |= prepared::BlockFormats::features();
         }
@@ -307,7 +327,15 @@ impl GpuContext {
         surface.configure(&device, &config);
 
         Ok(Self {
-            hdr_format: crate::post::hdr_format(&adapter),
+            hdr_format: if options.compact_color
+                && device
+                    .features()
+                    .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+            {
+                wgpu::TextureFormat::Rg11b10Ufloat
+            } else {
+                crate::post::hdr_format(&adapter)
+            },
             device,
             queue,
             surface,

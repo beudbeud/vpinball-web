@@ -215,6 +215,9 @@ impl GpuFrame {
 pub struct Batch {
     pub(crate) reflected: bool,
     pub(crate) bounds: (Vec3, Vec3),
+    /// Smaller boxes that hold the same triangles, for a mesh whose `bounds`
+    /// are mostly empty. Without any, `bounds` do.
+    pub(crate) pieces: Vec<(Vec3, Vec3)>,
     pub first_index: u32,
     pub index_count: u32,
     /// Index into `GpuScene::bind_groups`.
@@ -260,6 +263,15 @@ pub struct Batch {
 }
 
 impl Batch {
+    /// Boxes that together hold every triangle.
+    pub(crate) fn boxes(&self) -> &[(Vec3, Vec3)] {
+        if self.pieces.is_empty() {
+            std::slice::from_ref(&self.bounds)
+        } else {
+            &self.pieces
+        }
+    }
+
     pub(crate) fn visible_in(&self, head: bool, room: bool) -> bool {
         !self.hidden
             && (head || !self.backbox)
@@ -551,6 +563,7 @@ impl GpuScene {
             batches.push(Batch {
                 reflected: key.reflected,
                 bounds,
+                pieces: Vec::new(),
                 first_index,
                 index_count,
                 binding: bind_groups.len() - 1,

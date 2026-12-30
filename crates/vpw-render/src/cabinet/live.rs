@@ -393,11 +393,27 @@ impl GameCabinet {
             bounds.0 = bounds.0.min(p);
             bounds.1 = bounds.1.max(p);
         }
+        // The eye stands inside the box around a whole machine.
+        let pieces = |triangles: &[u32]| {
+            let corner = |&index: &u32| Vec3::from_array(self.vertices[index as usize].pos);
+            triangles
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|triangle| {
+                    let [a, b, c] = triangle.each_ref().map(corner);
+                    (a.min(b).min(c), a.max(b).max(c))
+                })
+                .collect::<Vec<_>>()
+        };
+        let (head_triangles, body_triangles) = self.indices.split_at(self.head_indices as usize);
+        let (head_pieces, body_pieces) = (pieces(head_triangles), pieces(body_triangles));
         vertices.extend(self.vertices);
         indices.extend(self.indices.iter().map(|i| base + i));
         let body = Batch {
             reflected: false,
             bounds,
+            pieces: body_pieces,
             first_index: first_index + self.head_indices,
             index_count: self.indices.len() as u32 - self.head_indices,
             binding,
@@ -419,6 +435,7 @@ impl GameCabinet {
         let head = (self.head_indices > 0).then(|| Batch {
             first_index,
             index_count: self.head_indices,
+            pieces: head_pieces,
             backbox: true,
             ..body.clone()
         });

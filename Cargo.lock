@@ -789,6 +789,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "drm"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a41816e58f47f49acfd956651055ddcf137c4882c2098c30c448817af21183a"
+dependencies = [
+ "bitflags 2.13.1",
+ "bytemuck",
+ "bytemuck_derive",
+ "drm-ffi",
+ "drm-fourcc",
+ "libc",
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "drm-ffi"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2890,7 +2905,7 @@ checksum = "aac18da81ebbf05109ab275b157c22a653bb3c12cf884450179942f81bcbf6c3"
 dependencies = [
  "as-raw-xcb-connection",
  "bytemuck",
- "drm",
+ "drm 0.14.1",
  "fastrand",
  "js-sys",
  "memmap2",
@@ -3288,11 +3303,14 @@ dependencies = [
 name = "vpw-desktop"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "base64",
  "cpal",
+ "drm 0.14.1",
  "env_logger",
  "gilrs",
  "image",
+ "libc",
  "log",
  "pollster",
  "serde",
@@ -3306,6 +3324,7 @@ dependencies = [
  "vpw-render",
  "vpw-table",
  "vpw-ui",
+ "wgpu",
  "winit",
 ]
 
@@ -3877,6 +3896,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
+ "drm 0.15.0",
  "glow",
  "glutin_wgl_sys",
  "gpu-allocator",

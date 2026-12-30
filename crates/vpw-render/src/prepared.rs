@@ -26,7 +26,7 @@ pub use layout::PictureLayout;
 use layout::StoredPicture;
 
 /// Raised whenever the stored pixels change, which retires older files.
-const STORE_VERSION: u32 = 2;
+const STORE_VERSION: u32 = 3;
 const FILE_EXTENSION: &str = "picture";
 
 /// One picture waiting on disk in the GPU's own layout.
@@ -78,7 +78,8 @@ impl PreparedPictures {
 /// How pictures are prepared.
 pub struct PictureStore {
     pub folder: PathBuf,
-    /// The longest side a picture keeps.
+    /// The side of the largest square a picture may cover. A narrow one keeps
+    /// up to twice that length.
     pub largest_side: u32,
     pub layout: PictureLayout,
     /// How much memory decoding may use, whatever the number of threads.

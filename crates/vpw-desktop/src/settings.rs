@@ -33,7 +33,6 @@ const ACTIONS: [(&str, Control); 9] = [
 fn defaults() -> Value {
     json!({
         "volume": 0.7, "volumeMachine": 1.0, "volumeTable": 1.0,
-        "flat": false, "adaptive": true,
         "camera": "perspective", "environment": "bar",
         "scoreSide": "left", "scoreDock": "top",
         "keys": {
@@ -49,7 +48,7 @@ fn defaults() -> Value {
         "launch": {
             "fullscreen": false, "screen": null, "dmd": false, "backglass": false,
             "rotate": 0, "profile": "auto", "maxTexture": null, "pup": true, "rom": null,
-            "compressTextures": null, "mipmaps": false,
+            "compressTextures": null, "mipmaps": null,
         },
     })
 }
@@ -100,19 +99,19 @@ impl Settings {
     fn layered(player: Layer, table: Option<Layer>, asked: Option<Profile>) -> Self {
         let mut profile = Profile::detect();
         let mut values = defaults();
-        values["graphics"] = json!(profile.graphics());
+        choose_profile(&mut values, profile);
         for layer in [Some(&player), table.as_ref()].into_iter().flatten() {
             // A profile is a set of graphics choices, and the layer's own
             // choices go over it.
             if let Some(chosen) = named_profile(&layer.values["launch"]["profile"]) {
                 profile = chosen;
-                values["graphics"] = json!(profile.graphics());
+                choose_profile(&mut values, profile);
             }
             merge(&mut values, layer.values.clone());
         }
         if let Some(asked) = asked {
             profile = asked;
-            values["graphics"] = json!(profile.graphics());
+            choose_profile(&mut values, profile);
         }
         Self {
             values,
@@ -167,6 +166,13 @@ impl Settings {
     pub fn number(&self, key: &str) -> f32 {
         self.values[key].as_f64().unwrap_or(1.0) as f32
     }
+}
+
+/// Left out of the defaults, so that a written file does not pin them.
+fn choose_profile(values: &mut Value, profile: Profile) {
+    values["graphics"] = json!(profile.graphics());
+    values["flat"] = json!(profile.flat());
+    values["adaptive"] = json!(profile.adaptive_resolution());
 }
 
 fn named_profile(name: &Value) -> Option<Profile> {
@@ -300,13 +306,36 @@ mod tests {
     #[test]
     fn a_profile_sets_the_graphics_and_the_same_file_adjusts_them() {
         let settings = layered(
-            json!({"graphics": {"resolution": 100}}),
+            json!({"graphics": {"resolution": 55}}),
             Some(json!({"launch": {"profile": "raspberry-pi"}, "graphics": {"bloom": true}})),
         );
         assert_eq!(settings.profile, Profile::RaspberryPi);
-        assert_eq!(settings.values["graphics"]["resolution"], 75);
+        assert_eq!(settings.values["graphics"]["resolution"], 100);
         assert_eq!(settings.values["graphics"]["bloom"], true);
         assert_eq!(settings.values["graphics"]["shadows"], false);
+    }
+
+    #[test]
+    fn a_raspberry_pi_draws_flat_unless_told_otherwise() {
+        let flat = |mut player: Value| {
+            player["launch"]["profile"] = json!("raspberry-pi");
+            layered(player, None).values["flat"].clone()
+        };
+        assert_eq!(flat(defaults()), true);
+        assert_eq!(flat(json!({"flat": false})), false);
+        let standard = json!({"launch": {"profile": "standard"}});
+        assert_eq!(layered(standard, None).values["flat"], false);
+    }
+
+    #[test]
+    fn a_raspberry_pi_keeps_its_resolution_unless_told_otherwise() {
+        let adaptive = |player: Value| layered(player, None).values["adaptive"].clone();
+        let raspberry_pi = json!({"launch": {"profile": "raspberry-pi"}});
+        assert_eq!(adaptive(raspberry_pi.clone()), false);
+        assert_eq!(adaptive(json!({"launch": {"profile": "standard"}})), true);
+        let mut told = raspberry_pi;
+        told["adaptive"] = json!(true);
+        assert_eq!(adaptive(told), true);
     }
 
     #[test]

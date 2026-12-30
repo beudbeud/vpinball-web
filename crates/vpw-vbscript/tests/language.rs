@@ -1401,6 +1401,23 @@ Dim v : v = t
     assert_eq!(e.number, 438, "{e}");
 }
 
+/// `TypeName` of a script class instance is the class's own name.
+///
+/// Lamp faders fill their slots with a `NullFadingObject` and recognise an
+/// unused one by that name. Answering "Object" sent the first assignment down
+/// the append path, which stopped Indiana Jones while loading.
+#[test]
+fn type_name_of_an_instance_is_its_class_name() {
+    let src = "Class NullFadingObject : End Class
+       Dim slots(1) : Set slots(0) = New NullFadingObject
+       Dim got : got = TypeName(slots(0))
+       If TypeName(slots(0)) = \"NullFadingObject\" Then slots(0) = Array(1, 2)
+       Dim last : last = UBound(slots(0))
+";
+    assert_eq!(text(src, "got"), "NullFadingObject");
+    assert_eq!(num(src, "last"), 1.0);
+}
+
 /// A single-line `If` whose statements are introduced by colons.
 ///
 /// `If c Then: a: Else: b` is one line and one statement, and the colon after

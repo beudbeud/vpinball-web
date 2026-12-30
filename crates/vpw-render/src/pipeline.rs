@@ -781,7 +781,7 @@ impl TablePipeline {
         gi: &crate::lights::Gi,
         field: [f32; 4],
         dynamic: Option<&crate::dynamic::DynamicParts>,
-    ) -> GpuFrame {
+    ) -> FrameViews {
         let mut data = GpuFrame::from_lighting(lighting);
         data.view_proj = view_proj.to_cols_array_2d();
         data.eye = [eye.x, eye.y, eye.z, 1.0];
@@ -808,7 +808,8 @@ impl TablePipeline {
         if let Some(parts) = dynamic {
             data.balls = parts.shadow_balls();
         }
-        queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&data));
+        self.write_live_frame(queue, &data);
+        let live = data;
         // Each ball already damages its projected bounds in the probe cache.
         data.balls.fill([0.0; 4]);
 
@@ -829,8 +830,19 @@ impl TablePipeline {
         let e = mirror.transform_point3(eye);
         data.eye = [e.x, e.y, e.z, 1.0];
         queue.write_buffer(&self.mirror_buffer, 0, bytemuck::bytes_of(&data));
-        data
+        FrameViews { live, mirror: data }
     }
+
+    /// Replaces what the scene is drawn with in the next submission.
+    pub(crate) fn write_live_frame(&self, queue: &wgpu::Queue, frame: &GpuFrame) {
+        queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(frame));
+    }
+}
+
+/// What a frame is drawn with, straight and seen in the playfield.
+pub struct FrameViews {
+    pub live: GpuFrame,
+    pub mirror: GpuFrame,
 }
 
 /// Creates the depth texture at the requested size.

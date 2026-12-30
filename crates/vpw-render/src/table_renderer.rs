@@ -27,7 +27,13 @@ struct TransmissionCache {
     target: Option<wgpu::TextureView>,
     projection: vpw_math::Mat4,
     lamps: Vec<(usize, crate::lights::GpuLight)>,
+    frames_since: u32,
 }
+
+/// How many frames the flat engine keeps the transmitted light for. Only the
+/// see-through pieces that move still read it there, and blinking lamps would
+/// have it blurred again on every frame.
+const FLAT_TRANSMISSION_FRAMES: u32 = 4;
 
 pub struct TableRenderer {
     graphics: vpw_ui::graphics::Graphics,
@@ -122,6 +128,24 @@ impl TableRenderer {
         options: crate::DeviceOptions,
     ) -> Result<Self, GpuInitError> {
         let gpu = GpuContext::new(target, width, height, options).await?;
+        Ok(Self::on_context(gpu, options))
+    }
+
+    /// The same, on a surface the host made itself. See
+    /// [`GpuContext::on_surface`].
+    pub async fn on_surface(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+        options: crate::DeviceOptions,
+    ) -> Result<Self, GpuInitError> {
+        let gpu = GpuContext::on_surface(instance, surface, width, height, options).await?;
+        Ok(Self::on_context(gpu, options))
+    }
+
+    fn on_context(gpu: GpuContext, options: crate::DeviceOptions) -> Self {
+        let (width, height) = gpu.size();
         // What the passes draw into, decided once from what this device can
         // actually draw into. See [`crate::post::hdr_format`].
         let hdr = gpu.hdr_format;
@@ -157,7 +181,7 @@ impl TableRenderer {
             hdr,
             samples,
         );
-        Ok(Self {
+        Self {
             ui: None,
             media_panel: None,
             backdrop: None,
@@ -190,7 +214,7 @@ impl TableRenderer {
             transmission: Default::default(),
             flat_on: false,
             render_scale: 1.0,
-        })
+        }
     }
 
     /// Switches the flat engine on or off. On, the table is photographed a
@@ -1328,9 +1352,10 @@ impl TableRenderer {
         };
         let view = self.gpu.frame_view(&frame);
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        self.post
-            .present_timed(&mut encoder, &view, None, self.scene_viewport(Some(ui)));
-        self.paint_ui(&mut encoder, &view, ui);
+        let viewport = self.scene_viewport(Some(ui));
+        self.prepare_ui(ui);
+        let pass = self.post.present_timed(&mut encoder, &view, None, viewport);
+        self.finish_with_ui(pass, Some(ui));
         self.gpu.queue.submit(Some(encoder.finish()));
         self.gpu.present(frame);
         Ok(true)
@@ -1393,6 +1418,25 @@ impl TableRenderer {
         painter.draw(&gpu.device, &gpu.queue, encoder, view, frame);
     }
 
+    fn prepare_ui(&mut self, frame: &vpw_ui::Frame) {
+        let gpu = &self.gpu;
+        self.ui
+            .get_or_insert_with(|| {
+                crate::ui::UiRenderer::new(&gpu.device, &gpu.queue, gpu.format())
+            })
+            .prepare(&gpu.device, &gpu.queue, frame);
+    }
+
+    /// Paints a prepared interface over the whole screen, whatever part of it
+    /// the scene took, and ends the pass.
+    fn finish_with_ui(&self, mut pass: wgpu::RenderPass<'_>, frame: Option<&vpw_ui::Frame>) {
+        if let (Some(painter), Some(frame)) = (&self.ui, frame) {
+            let (width, height) = self.gpu.size();
+            pass.set_viewport(0., 0., width as f32, height as f32, 0., 1.);
+            painter.paint(&mut pass, frame);
+        }
+    }
+
     /// Draws a frame. With no table loaded it only clears, which is still
     /// enough to tell that the chain down to WebGPU is alive.
     pub fn render(&mut self) -> Result<(), FrameError> {
@@ -1428,6 +1472,9 @@ impl TableRenderer {
         // uniform come from the scene buffers, which the quality ladder may
         // have shrunk — screen-space lookups live in those pixels.
         let (sw, sh) = self.gpu.size();
+        if let Some(ui) = ui {
+            self.prepare_ui(ui);
+        }
         let viewport = self.scene_viewport(ui);
         let aspect = sw as f32 / viewport.map_or(sh as f32, |v| v[3]);
         if self
@@ -1505,7 +1552,7 @@ impl TableRenderer {
             },
             projection,
         );
-        let mirror = self.pipeline.set_frame(
+        let frames = self.pipeline.set_frame(
             &self.gpu.queue,
             projection,
             self.camera.eye(),
@@ -1530,6 +1577,16 @@ impl TableRenderer {
             ToneCurve::Neutral => ToneMapper::Neutral,
         };
         self.post.set_lighting(&self.gpu.queue, &post_lighting);
+        // Overhead uses the dedicated score dock. Drawing the desktop windows
+        // as well would leave a second score underneath the pause button.
+        let desktop = self.view == crate::camera::View::Front && self.media_panel.is_none();
+        let overlay = self.overlay.as_ref().filter(|_| desktop);
+        let occupied = self
+            .flat
+            .as_ref()
+            .filter(|_| self.flat_on && overlay.is_none_or(|o| o.is_empty()))
+            .and_then(|flat| flat.occupied(projection, self.dynamic.as_ref(), &self.flashers));
+        self.post.set_occupied(occupied, self.pipeline.clear);
 
         let frame = self.gpu.acquire()?;
         let Some(frame) = frame else { return Ok(false) };
@@ -1553,12 +1610,16 @@ impl TableRenderer {
         let target = self.post.transmission_view();
         let transmission = self.transmission.target.as_ref() != Some(target)
             || self.transmission.projection != projection
-            || self.transmission.lamps != self.lights.transmitted_lamps;
+            || ((!self.flat_active()
+                || self.transmission.frames_since >= FLAT_TRANSMISSION_FRAMES)
+                && self.transmission.lamps != self.lights.transmitted_lamps);
+        self.transmission.frames_since = self.transmission.frames_since.saturating_add(1);
         if transmission {
             crate::pass::draw_lights_only(&mut encoder, target, &self.pipeline, &self.lights);
             self.post.blur_transmission(&mut encoder);
             self.transmission.target = Some(target.clone());
             self.transmission.projection = projection;
+            self.transmission.frames_since = 0;
             self.transmission
                 .lamps
                 .clone_from(&self.lights.transmitted_lamps);
@@ -1566,12 +1627,9 @@ impl TableRenderer {
             self.reflection_cache.stats.light_passes_reused += 1;
         }
         let mut reflected = false;
-        // Overhead uses the dedicated score dock. Drawing the desktop windows
-        // as well would leave a second score underneath the pause button.
-        let desktop = self.view == crate::camera::View::Front && self.media_panel.is_none();
-        let overlay = self.overlay.as_ref().filter(|_| desktop);
-        if let Some(flat) = self.flat.as_ref().filter(|f| self.flat_on && f.ready()) {
+        if let Some(flat) = self.flat.as_mut().filter(|f| self.flat_on && f.ready()) {
             flat.draw(
+                &self.gpu.device,
                 &self.gpu.queue,
                 &mut encoder,
                 &self.post,
@@ -1582,6 +1640,8 @@ impl TableRenderer {
                 Some(&self.flashers),
                 head,
                 overlay,
+                projection,
+                &frames.live,
             );
         } else {
             // The probe is a whole extra pass over the scene, so it is not drawn
@@ -1597,17 +1657,17 @@ impl TableRenderer {
                     scene,
                     self.dynamic.as_ref(),
                     &self.lights,
-                    mirror,
+                    frames.mirror,
                 );
             }
             self.draw_scene(&mut encoder, scene, head, room, desktop);
         }
         self.post.build_bloom(&mut encoder);
-        self.post
-            .present_timed(&mut encoder, &view, self.pipeline.timer.as_ref(), viewport);
-        if let Some(ui) = ui {
-            self.paint_ui(&mut encoder, &view, ui);
-        }
+        let timer = self.pipeline.timer.as_ref();
+        let pass = self
+            .post
+            .present_timed(&mut encoder, &view, timer, viewport);
+        self.finish_with_ui(pass, ui);
         if let Some(timer) = &self.pipeline.timer {
             timer.resolve(&mut encoder);
         }

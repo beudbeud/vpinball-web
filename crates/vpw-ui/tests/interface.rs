@@ -522,6 +522,7 @@ fn a_cabinet_shows_nothing_but_the_table() {
     let mut ui = start();
     ui.state.model.settings["camera"] = json!("cabinet");
     ui.state.model.score_elsewhere = true;
+    ui.state.model.touch = false;
     send(&mut ui, "game", Value::Null);
     send(&mut ui, "resize", json!({"width":1080,"height":1920}));
     let page = ui.page.as_ref().unwrap();

@@ -30,3 +30,10 @@ vpw-render.workspace = true
 vpw-table = { version = "0.1.0", path = "../vpw-table" }
 vpw-ui = { path = "../vpw-ui" }
 winit = "0.30.13"
+
+# Playing on a screen without a window system.
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = "0.38"
+drm = "0.14.1"
+libc = "0.2"
+wgpu = { version = "30.0.0", features = ["drm"] }

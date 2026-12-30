@@ -82,7 +82,7 @@ impl Value {
     }
 
     /// The name `TypeName` answers with.
-    pub fn type_name(&self) -> &'static str {
+    pub fn type_name(&self) -> &str {
         match self {
             Value::Empty => "Empty",
             Value::Null => "Null",
@@ -96,7 +96,7 @@ impl Value {
             Value::Object(o) => o.type_name(),
             // VBScript answers with the class's own name, which is what a
             // table checks against.
-            Value::Instance(_) => "Object",
+            Value::Instance(i) => &i.def.name,
             Value::Proc(_) => "Object",
         }
     }

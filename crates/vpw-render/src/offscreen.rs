@@ -81,12 +81,29 @@ pub struct Offscreen {
 
 impl Offscreen {
     pub async fn new(width: u32, height: u32) -> Result<Self, String> {
-        Self::create(width, height, wgpu::Features::empty()).await
+        Self::create(
+            width,
+            height,
+            Self::asked_samples(),
+            wgpu::Features::empty(),
+        )
+        .await
+    }
+
+    /// The same with one or four samples a pixel. `None` takes the most the
+    /// adapter has.
+    pub async fn with_samples(
+        width: u32,
+        height: u32,
+        samples: Option<u32>,
+    ) -> Result<Self, String> {
+        Self::create(width, height, samples, wgpu::Features::empty()).await
     }
 
     /// Require hardware pass timestamps when comparing shader variants.
     pub async fn with_timestamps(width: u32, height: u32) -> Result<Self, String> {
-        let mut gpu = Self::create(width, height, wgpu::Features::TIMESTAMP_QUERY).await?;
+        let features = wgpu::Features::TIMESTAMP_QUERY;
+        let mut gpu = Self::create(width, height, Self::asked_samples(), features).await?;
         gpu.pipeline.timer = crate::timing::Timer::new(&gpu.device);
         Ok(gpu)
     }
@@ -95,9 +112,16 @@ impl Offscreen {
         self.pipeline.timer.as_mut()?.take_sample()
     }
 
+    /// VPW_MSAA=1 or =4 chooses, which is how the benchmark takes a matched
+    /// pair on the same warmed-up device.
+    fn asked_samples() -> Option<u32> {
+        std::env::var("VPW_MSAA").ok().and_then(|v| v.parse().ok())
+    }
+
     async fn create(
         width: u32,
         height: u32,
+        asked: Option<u32>,
         required_features: wgpu::Features,
     ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -157,11 +181,7 @@ impl Offscreen {
         } else {
             1
         };
-        // VPW_MSAA=1 or =4 overrides, which is how the benchmark takes a
-        // matched pair on the same warmed-up device.
-        let samples = std::env::var("VPW_MSAA")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        let samples = asked
             .filter(|s| *s == 1 || (*s == 4 && flags.sample_count_supported(4)))
             .unwrap_or(samples);
         eprintln!("offscreen MSAA {samples}x");
@@ -245,6 +265,12 @@ impl Offscreen {
                 raster,
             );
         }
+    }
+
+    /// How many still pieces the flat engine shows as pictures, and whether
+    /// its steady lamps are summed into the photograph.
+    pub fn flat_savings(&self) -> (usize, bool) {
+        self.flat.as_ref().map(|f| f.savings()).unwrap_or_default()
     }
 
     pub fn flat_off(&mut self) {
@@ -534,7 +560,7 @@ impl Offscreen {
             scene.ao_scale,
             camera.view_projection(aspect),
         );
-        let mirror = self.pipeline.set_frame(
+        let frames = self.pipeline.set_frame(
             &self.queue,
             camera.view_projection(aspect),
             camera.eye(),
@@ -544,6 +570,15 @@ impl Offscreen {
             scene.field,
             self.dynamic.as_ref(),
         );
+        let occupied = self
+            .flat
+            .as_ref()
+            .filter(|_| self.overlay.as_ref().is_none_or(|o| o.is_empty()))
+            .and_then(|flat| {
+                let projection = camera.view_projection(aspect);
+                flat.occupied(projection, self.dynamic.as_ref(), &self.flashers)
+            });
+        self.post.set_occupied(occupied, self.pipeline.clear);
 
         let view = self
             .color
@@ -571,11 +606,12 @@ impl Offscreen {
                 scene,
                 self.dynamic.as_ref(),
                 &self.lights,
-                mirror,
+                frames.mirror,
             );
         }
-        if let Some(flat) = self.flat.as_ref().filter(|f| f.ready()) {
+        if let Some(flat) = self.flat.as_mut().filter(|f| f.ready()) {
             flat.draw(
+                &self.device,
                 &self.queue,
                 &mut encoder,
                 &self.post,
@@ -586,6 +622,8 @@ impl Offscreen {
                 Some(&self.flashers),
                 true,
                 self.overlay.as_ref(),
+                camera.view_projection(aspect),
+                &frames.live,
             );
         } else {
             let (color, resolve) = self.post.scene_color();

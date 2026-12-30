@@ -27,6 +27,7 @@
 
 use crate::scene::{table_sampler, upload_texture, white_texture};
 use std::collections::HashMap;
+use vpw_math::Vec3;
 use vpw_table::flasher::{BlendMode, Flasher, RenderMode, State};
 use vpw_table::geometry::Scene;
 use wgpu::util::DeviceExt;
@@ -785,6 +786,18 @@ impl Flashers {
             matches!(e.shape.mode, RenderMode::Flasher | RenderMode::Dmd)
                 && e.state.is_drawn()
                 && e.data.color[3] > 0.0
+        })
+    }
+
+    /// Boxes in the world around the flashers that are lit.
+    pub(crate) fn drawn_boxes(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.visible_layers().map(|(_, entry)| {
+            let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+            let outline = entry.shape.vertices.iter().fold(start, |(low, high), v| {
+                let at = Vec3::new(v.pos[0], v.pos[1], 0.0);
+                (low.min(at), high.max(at))
+            });
+            crate::flat::moved_box(outline, entry.shape.transform(&entry.state))
         })
     }
 

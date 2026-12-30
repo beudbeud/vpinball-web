@@ -42,7 +42,7 @@ pub fn beside_table(table: &Path, with_window: bool) -> Option<Backglass> {
         });
 
     // At the head's size from the start, or the lamps would not fit it.
-    let mut on_head = LitBackglass::new(for_head(&picture)?);
+    let mut on_head = LitBackglass::new(for_head(&picture, ART_WIDTH)?);
     let mut in_window = with_window.then(|| LitBackglass::new(picture.clone()));
     for bulb in directb2s::bulbs(&file) {
         let Some(lamp) = bulb.picture() else {
@@ -63,9 +63,10 @@ pub fn beside_table(table: &Path, with_window: bool) -> Option<Backglass> {
 }
 
 /// A backglass that is a video, as it looks before the video plays.
-pub fn from_video(video: &Path, with_window: bool) -> Option<Backglass> {
+/// Every frame is uploaded at the head's size, so a slow memory wants it small.
+pub fn from_video(video: &Path, with_window: bool, head_width: u32) -> Option<Backglass> {
     let picture = fitted(crate::video::still(video)?);
-    let on_head = LitBackglass::new(for_head(&picture)?);
+    let on_head = LitBackglass::new(for_head(&picture, head_width)?);
     let in_window = with_window.then(|| LitBackglass::new(picture.clone()));
     Some(Backglass {
         supplied: SuppliedBackglass {
@@ -78,10 +79,10 @@ pub fn from_video(video: &Path, with_window: bool) -> Option<Backglass> {
 }
 
 /// The size the head's artwork is reduced to.
-fn for_head(picture: &RgbaImage) -> Option<RgbaImage> {
+fn for_head(picture: &RgbaImage, largest_width: u32) -> Option<RgbaImage> {
     let (width, height) = picture.dimensions();
     let (rgba, width, height) =
-        vpw_table::backdrop::downscale(picture.as_raw(), width, height, ART_WIDTH);
+        vpw_table::backdrop::downscale(picture.as_raw(), width, height, largest_width);
     RgbaImage::from_raw(width, height, rgba)
 }
 

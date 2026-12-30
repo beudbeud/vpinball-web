@@ -24,6 +24,7 @@
 //! which is a cheap price for not having to think about it.
 
 use crate::pipeline::DEPTH_FORMAT;
+use vpw_math::Vec3;
 
 /// What the table is drawn into, when the device will draw into it.
 ///
@@ -205,6 +206,10 @@ pub struct Post {
     narrow_h: wgpu::RenderPipeline,
     narrow_v: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
+    /// See [`Post::set_occupied`].
+    occupied: Option<[u32; 4]>,
+    /// What the scene is cleared to.
+    empty: wgpu::Color,
 
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -401,6 +406,8 @@ impl Post {
             narrow_h: make("vpw-post-narrow-h", "narrow_h", format),
             narrow_v: make("vpw-post-narrow-v", "narrow_v", format),
             composite: make("vpw-post-composite", "composite", output_format),
+            occupied: None,
+            empty: wgpu::Color::BLACK,
             layout,
             sampler,
             uniforms,
@@ -705,6 +712,36 @@ impl Post {
         self.write_uniforms(queue);
     }
 
+    /// Says that outside these pixels of the scene there is only the color it
+    /// was cleared to, or with `None` that the scene may cover everything.
+    pub(crate) fn set_occupied(&mut self, occupied: Option<[u32; 4]>, empty: wgpu::Color) {
+        self.occupied = occupied;
+        self.empty = empty;
+    }
+
+    /// The color of the empty part of the output.
+    fn empty_output(&self) -> wgpu::Color {
+        let wgpu::Color { r, g, b, .. } = self.empty;
+        let scene = Vec3::new(r as f32, g as f32, b as f32) * self.exposure;
+        let [r, g, b] = crate::tone_mapping::map_scene(scene, self.tone_mapper)
+            .to_array()
+            .map(f64::from);
+        wgpu::Color { r, g, b, a: 1.0 }
+    }
+
+    /// The occupied pixels on the output, when nothing spreads out of them.
+    fn occupied_output(&self) -> Option<[u32; 4]> {
+        let area = self.occupied?;
+        if self.strength > 0.0 || self.ao_scale > 0.0 {
+            return None;
+        }
+        Some(scaled_area(
+            area,
+            (self.hdr.width, self.hdr.height),
+            self.full,
+        ))
+    }
+
     fn write_uniforms(&self, queue: &wgpu::Queue) {
         // The bright pass reads the full-resolution buffer, so its four taps are
         // one full-resolution texel apart even though it is writing into a
@@ -747,9 +784,21 @@ impl Post {
         target: &wgpu::TextureView,
         pipeline: &wgpu::RenderPipeline,
         bind: &wgpu::BindGroup,
+    ) {
+        let mut pass = Self::begin(encoder, label, target, None, None, wgpu::Color::TRANSPARENT);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn begin<'pass>(
+        encoder: &'pass mut wgpu::CommandEncoder,
+        label: &str,
+        target: &wgpu::TextureView,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
         viewport: Option<[f32; 4]>,
-    ) {
+        clear: wgpu::Color,
+    ) -> wgpu::RenderPass<'pass> {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             timestamp_writes,
@@ -758,7 +807,7 @@ impl Post {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    load: wgpu::LoadOp::Clear(clear),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -767,9 +816,7 @@ impl Post {
         if let Some([x, y, w, h]) = viewport {
             pass.set_viewport(x, y, w, h, 0., 1.);
         }
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind, &[]);
-        pass.draw(0..3, 0..1);
+        pass
     }
 
     /// Blurs the transmitted-light buffer in place, through the scratch buffer.
@@ -785,8 +832,6 @@ impl Post {
             &self.scratch.view,
             &self.narrow_h,
             self.from_transmission.as_ref().expect("built on resize"),
-            None,
-            None,
         );
         Self::quad(
             encoder,
@@ -794,8 +839,6 @@ impl Post {
             &self.transmission.view,
             &self.narrow_v,
             self.from_scratch.as_ref().expect("built on resize"),
-            None,
-            None,
         );
     }
 
@@ -811,8 +854,6 @@ impl Post {
             &self.bloom.view,
             &self.cut_off,
             self.from_hdr.as_ref().expect("built on resize"),
-            None,
-            None,
         );
         Self::quad(
             encoder,
@@ -820,8 +861,6 @@ impl Post {
             &self.scratch.view,
             &self.wide_h,
             self.from_bloom.as_ref().expect("built on resize"),
-            None,
-            None,
         );
         Self::quad(
             encoder,
@@ -829,8 +868,6 @@ impl Post {
             &self.bloom.view,
             &self.wide_v,
             self.from_scratch.as_ref().expect("built on resize"),
-            None,
-            None,
         );
     }
 
@@ -839,22 +876,36 @@ impl Post {
         self.present_timed(encoder, target, None, None);
     }
 
-    pub(crate) fn present_timed(
+    /// The same, leaving the pass open for the interface: on a tiled GPU a
+    /// pass of its own would read the whole screen back and write it again.
+    pub(crate) fn present_timed<'pass>(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &'pass mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         timer: Option<&crate::timing::Timer>,
         viewport: Option<[f32; 4]>,
-    ) {
-        Self::quad(
+    ) -> wgpu::RenderPass<'pass> {
+        let occupied = self.occupied_output().filter(|_| viewport.is_none());
+        let clear = occupied.map_or(wgpu::Color::TRANSPARENT, |_| self.empty_output());
+        let mut pass = Self::begin(
             encoder,
             "vpw-composite",
             target,
-            &self.composite,
-            self.hdr_with_bloom.as_ref().expect("built on resize"),
             crate::timing::stamps(timer, crate::timing::Stage::Composite),
             viewport,
+            clear,
         );
+        pass.set_pipeline(&self.composite);
+        let bind = self.hdr_with_bloom.as_ref().expect("built on resize");
+        pass.set_bind_group(0, bind, &[]);
+        if let Some([x, y, width, height]) = occupied {
+            pass.set_scissor_rect(x, y, width, height);
+        }
+        pass.draw(0..3, 0..1);
+        if occupied.is_some() {
+            pass.set_scissor_rect(0, 0, self.full.0, self.full.1);
+        }
+        pass
     }
 
     /// Everything after the table pass, in order.
@@ -876,4 +927,38 @@ impl Post {
     /// The depth format the table pass uses, so callers do not have to reach
     /// into two modules for one frame.
     pub const DEPTH: wgpu::TextureFormat = DEPTH_FORMAT;
+}
+
+/// Pixels of one picture on another of a different size, rounded outwards and
+/// with room for the filter to reach into.
+pub(crate) fn scaled_area(
+    [x, y, width, height]: [u32; 4],
+    from: (u32, u32),
+    to: (u32, u32),
+) -> [u32; 4] {
+    if from == to {
+        return [x, y, width, height];
+    }
+    let along = |start: u32, length: u32, from: u32, to: u32| {
+        let ratio = to as f32 / from as f32;
+        let first = ((start as f32 - 1.0) * ratio).floor().max(0.0) as u32;
+        let last = ((start + length + 1) as f32 * ratio).ceil() as u32;
+        let first = first.min(to);
+        (first, last.clamp(first, to) - first)
+    };
+    let (x, width) = along(x, width, from.0, to.0);
+    let (y, height) = along(y, height, from.1, to.1);
+    [x, y, width, height]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scaled_area;
+
+    #[test]
+    fn an_area_grows_onto_a_larger_picture_and_stays_inside_it() {
+        let area = [10, 0, 20, 50];
+        assert_eq!(scaled_area(area, (100, 50), (100, 50)), area);
+        assert_eq!(scaled_area(area, (100, 50), (200, 100)), [18, 0, 44, 100]);
+    }
 }

@@ -103,7 +103,7 @@ pub struct Options {
     pub view: Option<String>,
     pub max_texture: Option<u32>,
     pub compress_textures: Option<bool>,
-    pub mipmaps: bool,
+    pub mipmaps: Option<bool>,
     pub profile: Option<Profile>,
 }
 
@@ -145,7 +145,10 @@ impl Options {
                 let compress = switch()?;
                 self.compress_textures.get_or_insert(compress);
             }
-            "mipmaps" => self.mipmaps |= switch()?,
+            "mipmaps" => {
+                let mipmaps = switch()?;
+                self.mipmaps.get_or_insert(mipmaps);
+            }
             "maxTexture" => {
                 let side = number()?;
                 if side < SMALLEST_TEXTURE_CAP {
@@ -220,7 +223,7 @@ pub fn parse(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
             "--list-screens" => return Ok(Command::ListScreens),
             "--fullscreen" => options.fullscreen = true,
             "--compress-textures" => options.compress_textures = Some(true),
-            "--mipmaps" => options.mipmaps = true,
+            "--mipmaps" => options.mipmaps = Some(true),
             "--no-pup" => options.without_pup = true,
             "--rom" => options.rom = Some(value()?.into()),
             "--screen" => {
@@ -333,7 +336,7 @@ mod tests {
         assert_eq!(options.rotation.map(|rotation| rotation.quarters), Some(3));
         assert_eq!(options.max_texture, None);
         assert_eq!(options.compress_textures, Some(false));
-        assert!(options.mipmaps);
+        assert_eq!(options.mipmaps, Some(true));
         assert_eq!(mistakes.len(), 2, "{mistakes:?}");
     }
 

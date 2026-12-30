@@ -4,9 +4,15 @@ mod app;
 mod audio;
 mod backglass;
 mod directb2s;
+#[cfg(target_os = "linux")]
+mod display_device;
 mod display_window;
 mod files;
 mod gamepad;
+#[cfg(target_os = "linux")]
+mod keyboard;
+#[cfg(target_os = "linux")]
+mod kms;
 mod light;
 mod lit_backglass;
 mod loading;
@@ -18,6 +24,7 @@ mod placement;
 mod player;
 mod pup;
 mod rotation;
+mod session;
 mod settings;
 mod video;
 
@@ -74,6 +81,10 @@ fn play(mut options: options::Options) -> Result<(), String> {
     if let Some(rom) = options.rom.as_ref().filter(|rom| !rom.exists()) {
         return Err(format!("{}: no such ROM file or folder", rom.display()));
     }
+    #[cfg(target_os = "linux")]
+    if kms::is_needed() {
+        return kms::play(&options, settings, folders);
+    }
     let mut app = app::App::new(options, settings, folders);
     run(&mut app)?;
     app.failure.map_or(Ok(()), Err)
@@ -87,6 +98,11 @@ fn run(app: &mut impl ApplicationHandler) -> Result<(), String> {
 
 /// Screens can only be enumerated from inside a running event loop.
 fn list_screens() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if kms::is_needed() {
+        print!("{}", kms::describe_screens());
+        return Ok(());
+    }
     struct Listing;
     impl ApplicationHandler for Listing {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {

@@ -64,7 +64,7 @@ saved in the table's file if that already names the setting, and in
 | `profile` | `"auto"`, `"standard"` or `"raspberry-pi"`; `graphics` in the same file adjusts it |
 | `maxTexture` | Pixels, 2048 or more |
 | `compressTextures` | `true` or `false`; without it, the profile decides |
-| `mipmaps` | `true` stores smaller copies of the textures as well |
+| `mipmaps` | `true` or `false`, for smaller copies of the textures; without it, the profile decides |
 | `pup` | `false` leaves out the video of a PuP pack |
 | `rom` | An archive or a folder, relative to the table |
 
@@ -75,7 +75,8 @@ when the player starts, and ignored.
 
 The first start of a table decodes its textures and stores them; later starts
 only read them. Textures are held to 4096 pixels a side, or 2048 on a computer
-with less than 6 GB of memory. `--max-texture <pixels>` chooses another size:
+with less than 6 GB of memory; one that is long and narrow, such as a playfield,
+keeps up to twice that length. `--max-texture <pixels>` chooses another size:
 smaller saves memory, larger keeps the detail of 8192-pixel light maps.
 
 Medieval Madness (VPW 1.0.1, 427 MB) takes about this much on a laptop with
@@ -103,13 +104,36 @@ whose memory is much slower, is still to be measured.
 
 ## Raspberry Pi
 
-On a Raspberry Pi the player starts with lighter settings: 75 % resolution, no
+On a Raspberry Pi the player starts with lighter settings: no
 multisampling, bloom, shadows, traced light, ambient occlusion or live
-reflections, compressed textures, and late frames shown at once where the display allows it. They
+reflections, compressed textures with mipmaps, and late frames shown at once where the display allows it. They
 follow the Raspberry Pi profile Recalbox uses for Visual Pinball. Settings
 changed in the menu are kept. `--profile raspberry-pi` tries them on another
-computer and `--profile standard` turns them off. The player has not been
-measured on a Raspberry Pi yet.
+computer and `--profile standard` turns them off.
+
+The profile also turns on the flat renderer: the fixed parts of the table are
+photographed once, with one layer per lamp, and only what moves is drawn live.
+Each photograph is the mean of four, a fraction of a pixel apart, which smooths
+the table without multisampling. They are taken again after a change of view, and
+the picture is slow meanwhile. The resolution stays at 100 %; `"adaptive": true`
+lets slow frames lower it. A `"flat": false` in `settings.json` or in the
+table's file goes over it.
+
+Moving parts that keep still are photographed as well, and lamps that burn
+steadily are added to the photograph of the table, until something changes.
+
+Measured on a Raspberry Pi 5 with 4 GB at 1920x1080 on Daft Punk: 60 frames a
+second, also on an upright screen (`--view cabinet --rotate 270`) with a ball in
+play.
+
+## Without a desktop
+
+When neither `DISPLAY` nor `WAYLAND_DISPLAY` is set, as on Recalbox, the player
+takes the whole screen through DRM and reads keyboards and gamepads from the
+kernel. It needs Vulkan, access to `/dev/dri` and `/dev/input`, and no other
+program holding the screen. It uses the screen's preferred mode; `--screen` and
+`--list-screens` choose among the connected ones. There is no mouse, and the
+DMD and backglass windows are left out.
 
 ## Measuring performance
 
@@ -171,8 +195,7 @@ player to keep both low:
   knows) runs on a thread of its own. Its sound comes 20 ms later.
 - The table's fixed geometry fills the depth buffer before it is lit, so hidden
   pixels cost next to nothing. The picture is the same.
-- The Raspberry Pi profile draws three quarters of the resolution, without
-  multisampling, reflections, bloom or ambient occlusion.
+- The Raspberry Pi profile uses the flat renderer, without multisampling, reflections, bloom or ambient occlusion.
 
 What remains on a baked table is mostly its light layers, one per lit lamp.
 

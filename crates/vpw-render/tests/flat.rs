@@ -260,3 +260,200 @@ fn a_lamp_switches_in_the_flat_world() {
     // Leave the world as found for the other tests.
     gpu.flat_off();
 }
+
+/// Tables lay cut-out artwork over the whole field, and the flippers and the
+/// ball play underneath it.
+#[test]
+fn a_ball_is_seen_through_the_holes_of_a_sheet() {
+    let Some(mut held) = gpu() else { return };
+    let gpu = &mut *held;
+    let mut scene = floor_with_lamp();
+    let mut sheet = scene.meshes[0].clone();
+    sheet.name = "Sheet".into();
+    sheet.kind = MeshKind::Primitive;
+    sheet.image = "holes".into();
+    for vertex in &mut sheet.vertices {
+        vertex.pos[2] = 205.0;
+    }
+    scene.meshes.push(sheet);
+    scene.images.push(vpw_table::geometry::Image {
+        name: "holes".into(),
+        encoded: None,
+        rgba: Some(vec![0; 4 * 4 * 4]),
+        width: 4,
+        height: 4,
+        has_alpha: true,
+        alpha_test: 0.5,
+        redrawn: false,
+    });
+    let camera = top_down();
+    let uploaded = gpu.upload(&scene);
+    gpu.upload_lights(&scene);
+    gpu.upload_dynamic(&scene, &[]);
+    gpu.set_bloom(0.0);
+    gpu.flat_on(&uploaded, &camera);
+    let empty = gpu.render(&uploaded, &camera);
+    let ball = Mat4::from_scale_rotation_translation(
+        Vec3::splat(100.0),
+        vpw_math::Quat::IDENTITY,
+        Vec3::new(200.0, 200.0, 100.0),
+    );
+    gpu.dynamic
+        .as_mut()
+        .expect("uploaded above")
+        .set_ball_transform(&gpu.queue, 0, Some(ball));
+    let played = gpu.render(&uploaded, &camera);
+    gpu.flat_off();
+    gpu.dynamic = None;
+    let diff = mean_diff(&empty, &played);
+    assert!(diff > 0.2, "the ball is hidden by a hole: {diff:.3}");
+}
+
+/// The empty part of the picture skips the work of the full one. It has to
+/// come out the same color, and shrink when something moves into it.
+#[test]
+fn the_empty_part_of_a_flat_frame_is_the_rendered_one() {
+    use vpw_table::geometry::ToneMapper;
+    for tone_mapper in [
+        ToneMapper::Reinhard,
+        ToneMapper::AgX,
+        ToneMapper::Filmic,
+        ToneMapper::Neutral,
+    ] {
+        check_the_empty_part(tone_mapper);
+    }
+}
+
+fn check_the_empty_part(tone_mapper: vpw_table::geometry::ToneMapper) {
+    let Some(mut held) = gpu() else { return };
+    let gpu = &mut *held;
+    let mut scene = floor_with_lamp();
+    scene.lighting.tone_mapper = tone_mapper;
+    let mut camera = Camera::framing(
+        Vec3::new(-2000.0, -2000.0, 0.0),
+        Vec3::new(2000.0, 2000.0, 0.0),
+        W as f32 / H as f32,
+    );
+    camera.inclination = 89.0;
+    let uploaded = gpu.upload(&scene);
+    gpu.upload_lights(&scene);
+    gpu.upload_dynamic(&scene, &[]);
+    gpu.set_bloom(0.0);
+    let ball = Mat4::from_scale_rotation_translation(
+        Vec3::splat(150.0),
+        vpw_math::Quat::IDENTITY,
+        Vec3::new(1500.0, 0.0, 150.0),
+    );
+    let mut frames = |flat: bool| {
+        if flat {
+            gpu.flat_on(&uploaded, &camera);
+        }
+        [None, Some(ball)].map(|pose| {
+            let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+            dynamic.set_ball_transform(&gpu.queue, 0, pose);
+            gpu.render(&uploaded, &camera)
+        })
+    };
+    let real = frames(false);
+    let flat = frames(true);
+    gpu.flat_off();
+    gpu.dynamic = None;
+    assert!(mean_diff(&real[0], &real[1]) > 0.05, "the ball is in shot");
+    for (real, flat) in real.iter().zip(&flat) {
+        assert_eq!(real[..4], flat[..4], "the empty corner, {tone_mapper:?}");
+        let diff = mean_diff(real, flat);
+        assert!(diff < 0.5, "mean difference {diff:.3}");
+    }
+}
+
+/// A ball-shaped toy the script could move.
+fn toy(at: Vec3) -> vpw_table::animation::AnimatedPart {
+    let mut mesh = vpw_table::ball::mesh();
+    mesh.name = "Toy".into();
+    mesh.transform = toy_place(at);
+    vpw_table::animation::AnimatedPart {
+        mesh,
+        base: Mat4::IDENTITY,
+        local: Mat4::IDENTITY,
+        anim: vpw_table::animation::Animation::Fixed,
+    }
+}
+
+fn toy_place(at: Vec3) -> Mat4 {
+    Mat4::from_translation(at) * Mat4::from_scale(Vec3::splat(100.0))
+}
+
+/// A picture that is only worth anything if nobody can tell: every frame here
+/// is compared with the one a fresh flat engine draws, where nothing has kept
+/// still for long enough yet.
+#[test]
+fn what_keeps_still_looks_the_same_from_a_picture() {
+    let gpu = pollster::block_on(Offscreen::with_samples(W, H, Some(1)));
+    let Ok(mut gpu) = gpu else { return };
+    let mut scene = floor_with_lamp();
+    scene.lights[0].falloff_radius = 700.0;
+    let camera = top_down();
+    let uploaded = gpu.upload(&scene);
+    gpu.upload_lights(&scene);
+    let (left, right) = (Vec3::new(-150.0, 0.0, 100.0), Vec3::new(150.0, 0.0, 100.0));
+    gpu.upload_dynamic(&scene, &[toy(left), toy(right)]);
+    gpu.set_bloom(0.0);
+    let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+    dynamic.set_part_tint(&gpu.queue, 0, [1.0, 0.0, 0.0]);
+
+    let place = |gpu: &mut Offscreen, piece: usize, at: Vec3| {
+        let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+        dynamic.set_part_transform(&gpu.queue, piece, toy_place(at));
+    };
+    let settle = |gpu: &mut Offscreen| {
+        for _ in 0..60 {
+            gpu.render(&uploaded, &camera);
+        }
+        let picture = gpu.render(&uploaded, &camera);
+        (picture, gpu.flat_savings())
+    };
+    let fresh = |gpu: &mut Offscreen| {
+        gpu.flat_on(&uploaded, &camera);
+        let picture = gpu.render(&uploaded, &camera);
+        assert_eq!(gpu.flat_savings().0, 0);
+        picture
+    };
+    let same = |what: &str, a: &[u8], b: &[u8]| {
+        let diff = mean_diff(a, b);
+        assert!(diff < 0.1, "{what}: {diff:.3}");
+    };
+
+    let live = fresh(&mut gpu);
+    let (settled, savings) = settle(&mut gpu);
+    assert_eq!(savings, (2, true));
+    same("two toys at rest", &live, &settled);
+
+    // One moves partly under the other, whose picture has to hide it.
+    let below = Vec3::new(80.0, 0.0, -40.0);
+    place(&mut gpu, 0, below);
+    let under = gpu.render(&uploaded, &camera);
+    assert_eq!(gpu.flat_savings().0, 1, "only the one that moved is live");
+    let above = Vec3::new(80.0, 0.0, 260.0);
+    place(&mut gpu, 0, above);
+    let over = gpu.render(&uploaded, &camera);
+    let hidden = mean_diff(&under, &over);
+    assert!(hidden > 0.5, "the two must differ: {hidden:.3}");
+
+    gpu.lights.set_state(0, 0.0, 1.0);
+    let dark = gpu.render(&uploaded, &camera);
+    assert!(gpu.flat_savings().1);
+    same("a steady lamp goes out", &fresh(&mut gpu), &dark);
+    gpu.lights.set_state(0, 1.0, 1.0);
+    same("a toy above another", &fresh(&mut gpu), &over);
+    place(&mut gpu, 0, below);
+    same("a toy under another", &fresh(&mut gpu), &under);
+
+    // A ball darkens what it is close to, so that is drawn live again.
+    settle(&mut gpu);
+    let ball =
+        Mat4::from_translation(Vec3::new(150.0, 0.0, 260.0)) * Mat4::from_scale(Vec3::splat(25.0));
+    let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+    dynamic.set_ball_transform(&gpu.queue, 0, Some(ball));
+    gpu.render(&uploaded, &camera);
+    assert_eq!(gpu.flat_savings().0, 1, "the ball is next to one of them");
+}

@@ -25,7 +25,11 @@ pub(super) struct Picture {
 /// The size a picture is kept at, in the same proportions.
 pub(super) fn shrunk_size(width: u32, height: u32, largest_side: u32) -> (u32, u32) {
     let longest = width.max(height);
-    if longest <= largest_side {
+    let covered = u64::from(width) * u64::from(height);
+    // Playfields are long and narrow, and shown over the whole screen.
+    let narrow = longest <= largest_side.saturating_mul(2)
+        && covered <= u64::from(largest_side) * u64::from(largest_side);
+    if longest <= largest_side || narrow {
         return (width, height);
     }
     let scale = |n| ((u64::from(n) * u64::from(largest_side)) / u64::from(longest)).max(1) as u32;

@@ -133,7 +133,33 @@ impl UiRenderer {
         target: &wgpu::TextureView,
         frame: &Frame,
     ) {
-        if frame.quads.is_empty() || frame.size.min_element() <= 0.0 {
+        self.prepare(device, queue, frame);
+        if Self::is_empty(frame) {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vpw-ui"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        self.paint(&mut pass, frame);
+    }
+
+    fn is_empty(frame: &Frame) -> bool {
+        frame.quads.is_empty() || frame.size.min_element() <= 0.0
+    }
+
+    /// Uploads what [`Self::paint`] draws.
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &Frame) {
+        if Self::is_empty(frame) {
             return;
         }
         let changed = self.previous.as_ref().is_none_or(|prev| prev != frame);
@@ -206,20 +232,13 @@ impl UiRenderer {
             queue.write_buffer(buffer, 0, bytes);
             self.previous = Some(frame.clone());
         }
-        let buffer = self.buffer.as_ref().unwrap();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vpw-ui"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
+    }
+
+    /// Draws a prepared frame over what the pass already holds.
+    pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>, frame: &Frame) {
+        let Some(buffer) = self.buffer.as_ref().filter(|_| !Self::is_empty(frame)) else {
+            return;
+        };
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.atlas, &[]);
         pass.set_vertex_buffer(0, buffer.slice(..));

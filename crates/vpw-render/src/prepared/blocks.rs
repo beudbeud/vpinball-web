@@ -53,8 +53,9 @@ pub(super) fn compress(
     use ctt_etcpak::Surface;
     /// Keeps the working copy small next to the picture.
     const STRIP_ROWS: u32 = 16 * BLOCK_SIDE;
-    /// Off, the encoder tries every kind of block instead of guessing one.
-    const GUESS: bool = false;
+    /// The encoder guesses the kind of each block. The code that tries them all
+    /// is broken on ARM: it loses most of the detail within a block.
+    const GUESS: bool = true;
 
     let texels = rgba.as_chunks::<4>().0;
     let padded_width = width.next_multiple_of(BLOCK_SIDE);

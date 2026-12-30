@@ -38,6 +38,7 @@ pub fn read(
     path: PathBuf,
     with_backglass: bool,
     pup_libraries: Vec<PathBuf>,
+    head_video_width: u32,
     store: PictureStore,
 ) -> Receiver<Result<ReadTable, String>> {
     let (sender, receiver) = channel();
@@ -52,9 +53,9 @@ pub fn read(
                 let mut window_display = None;
                 let mut backglass_video = vpw_table::rom::game_name(parsed.script())
                     .and_then(|game| pup::backglass_video(&game, &pup_libraries));
-                let from_video = backglass_video
-                    .as_deref()
-                    .and_then(|video| backglass::from_video(video, with_backglass));
+                let from_video = backglass_video.as_deref().and_then(|video| {
+                    backglass::from_video(video, with_backglass, head_video_width)
+                });
                 if from_video.is_none() {
                     backglass_video = None;
                 }

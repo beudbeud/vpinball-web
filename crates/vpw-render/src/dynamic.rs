@@ -24,6 +24,7 @@
 
 use crate::pipeline::TablePipeline;
 use crate::scene::{GpuVertex, table_sampler, white_texture};
+use crate::texture_upload::{finish_writes, geometry_buffer};
 use vpw_math::{Mat4, Vec3};
 use vpw_table::animation::AnimatedPart;
 use vpw_table::geometry::{Material, Mesh, Scene};
@@ -99,6 +100,9 @@ impl LightLayer {
         self.written != 0.0 && self.color != [0.0; 3]
     }
 }
+
+/// How many pieces are made before their uniforms are sent to the GPU.
+const PARTS_PER_SUBMISSION: usize = 64;
 
 /// One moving piece: a range of indices, a material and a matrix.
 struct Part {
@@ -225,8 +229,11 @@ impl DynamicParts {
         let sampler = table_sampler(device);
         let white = white_texture(device, queue);
 
-        let mut vertices: Vec<GpuVertex> = Vec::new();
-        let mut indices: Vec<u32> = Vec::new();
+        // To the size: a modern table has millions of them, and growing holds
+        // them twice.
+        let count = |of: fn(&Mesh) -> usize| animated.iter().map(|part| of(&part.mesh)).sum();
+        let mut vertices: Vec<GpuVertex> = Vec::with_capacity(count(|mesh| mesh.vertices.len()));
+        let mut indices: Vec<u32> = Vec::with_capacity(count(|mesh| mesh.indices.len()));
         let mut parts = Vec::with_capacity(animated.len() + MAX_BALLS);
 
         // A piece's vertices go in **unbaked**: the whole point is that its
@@ -367,6 +374,9 @@ impl DynamicParts {
                 surface.shadow_light,
             );
             parts.push(part_made);
+            if parts.len().is_multiple_of(PARTS_PER_SUBMISSION) {
+                finish_writes(device, queue);
+            }
         }
 
         let first_ball = parts.len();
@@ -452,16 +462,20 @@ impl DynamicParts {
             material_layout: pipeline.material_layout.clone(),
             sampler,
             white,
-            vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("vpw-dynamic-vertices"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            }),
-            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("vpw-dynamic-indices"),
-                contents: bytemuck::cast_slice(&indices),
-                usage: wgpu::BufferUsages::INDEX,
-            }),
+            vertices: geometry_buffer(
+                device,
+                queue,
+                "vpw-dynamic-vertices",
+                vertices,
+                wgpu::BufferUsages::VERTEX,
+            ),
+            indices: geometry_buffer(
+                device,
+                queue,
+                "vpw-dynamic-indices",
+                indices,
+                wgpu::BufferUsages::INDEX,
+            ),
             parts,
             first_ball,
             blended_order,

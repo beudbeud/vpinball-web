@@ -23,6 +23,7 @@
 //!   so early-Z can throw away what is covered, and the transparent ones the
 //!   other way round because there the order really does change the result.
 
+use crate::texture_upload::geometry_buffer;
 use std::collections::HashMap;
 use vpw_math::Vec3;
 use vpw_table::geometry::{Mesh, Scene};
@@ -658,16 +659,20 @@ impl GpuScene {
 
         Self {
             redrawn,
-            vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("vpw-vertices"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            }),
-            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("vpw-indices"),
-                contents: bytemuck::cast_slice(&indices),
-                usage: wgpu::BufferUsages::INDEX,
-            }),
+            vertices: geometry_buffer(
+                device,
+                queue,
+                "vpw-vertices",
+                vertices,
+                wgpu::BufferUsages::VERTEX,
+            ),
+            indices: geometry_buffer(
+                device,
+                queue,
+                "vpw-indices",
+                indices,
+                wgpu::BufferUsages::INDEX,
+            ),
             batches,
             bind_groups,
             stats,

@@ -177,6 +177,24 @@ pub(crate) fn upload(
     texture
 }
 
+/// Moves a table's geometry to the GPU, leaving no copy of it behind.
+pub(crate) fn geometry_buffer<T: bytemuck::NoUninit>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    contents: Vec<T>,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    let bytes = bytemuck::cast_slice(&contents);
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytes,
+        usage,
+    });
+    release_staging(device, queue, bytes.len());
+    buffer
+}
+
 /// Hands a large upload to the GPU at once and frees its temporary copy.
 ///
 /// Native wgpu keeps the staging copy of every written texture until the next
@@ -188,17 +206,28 @@ fn release_staging(device: &wgpu::Device, queue: &wgpu::Queue, bytes: usize) {
     /// Small pictures are left to pile up: waiting for each costs more time
     /// than their copies cost memory.
     const LARGE_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
-    if bytes < LARGE_UPLOAD_BYTES {
-        return;
-    }
-    queue.submit(None);
-    if let Err(error) = device.poll(wgpu::PollType::wait_indefinitely()) {
-        log::warn!("could not wait for a texture upload: {error}");
+    if bytes >= LARGE_UPLOAD_BYTES {
+        finish_writes(device, queue);
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 fn release_staging(_: &wgpu::Device, _: &wgpu::Queue, _: usize) {}
+
+/// Carries out the writes made so far, and frees what they held.
+///
+/// However small, each one costs the driver of a Raspberry Pi half a megabyte
+/// until it is submitted: gigabytes over the thousand pieces of a table.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn finish_writes(device: &wgpu::Device, queue: &wgpu::Queue) {
+    queue.submit(None);
+    if let Err(error) = device.poll(wgpu::PollType::wait_indefinitely()) {
+        log::warn!("could not wait for an upload: {error}");
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn finish_writes(_: &wgpu::Device, _: &wgpu::Queue) {}
 
 #[cfg(test)]
 mod tests {

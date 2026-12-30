@@ -11,6 +11,7 @@ use vpw_render::prepared::{PictureStore, PreparedPictures};
 
 use crate::backglass;
 use crate::lit_backglass::LitBackglass;
+use crate::memory;
 use crate::pup;
 
 /// A table read from disk, ready for its script to be started.
@@ -68,7 +69,7 @@ pub fn read(
                     window_display = glass.supplied.display;
                     parsed.supply_backglass(glass.supplied);
                 }
-                let (mut vpx, mut scene, _) = parsed.into_scene(None);
+                let (vpx, mut scene, _) = parsed.into_player_scene();
                 let rom = vpw_table::rom::detect(&vpx.gamedata.code.string);
                 if with_backglass && window_backglass.is_none() {
                     window_backglass = backglass::on_machine(&scene).map(LitBackglass::new);
@@ -76,9 +77,8 @@ pub fn read(
                 // A table that models its own head shows its own artwork.
                 let scene_has_built_head = scene.built_head;
                 log::info!("table read after {:.1?}", started.elapsed());
-                // The scene has its own copy of the artwork.
-                vpx.images = Vec::new();
                 let pictures = store.prepare(&mut scene);
+                memory::return_freed();
                 log::info!("pictures ready after {:.1?}", started.elapsed());
                 ReadTable {
                     vpx,

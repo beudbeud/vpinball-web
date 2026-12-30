@@ -28,6 +28,16 @@ pub fn decoding_budget() -> u64 {
     (available / 4).clamp(LEAST, MOST)
 }
 
+/// Gives memory that was freed back to the system. The allocator keeps what the
+/// decoding threads used, which the GPU then lacks where they share memory.
+pub fn return_freed() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it only touches the allocator's own state, under its locks.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 fn field_kib(field: &str) -> Option<u64> {
     parse_kib(&std::fs::read_to_string("/proc/meminfo").ok()?, field)
 }

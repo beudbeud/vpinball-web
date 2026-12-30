@@ -437,12 +437,29 @@ impl GpuContext {
     /// none. Asked, not assumed —
     /// that is the whole difference between robust and usually-fine.
     pub fn msaa_samples(&self, format: wgpu::TextureFormat) -> u32 {
+        if self.multisampling {
+            self.most_samples(format)
+        } else {
+            1
+        }
+    }
+
+    fn most_samples(&self, format: wgpu::TextureFormat) -> u32 {
         let flags = self.adapter.get_texture_format_features(format).flags;
-        if self.multisampling && flags.sample_count_supported(4) {
+        if flags.sample_count_supported(4) {
             4
         } else {
             1
         }
+    }
+
+    /// The samples of a frame, and of the photographs the flat engine draws it
+    /// from: those are worth the most there is, whatever the host wants.
+    fn flat_samples(&self) -> [u32; 2] {
+        [
+            self.msaa_samples(self.hdr_format),
+            self.most_samples(self.hdr_format),
+        ]
     }
 
     pub fn format(&self) -> wgpu::TextureFormat {

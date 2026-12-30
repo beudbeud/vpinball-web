@@ -71,6 +71,7 @@ pub struct Offscreen {
     hdr: wgpu::TextureFormat,
     hdr_usages: wgpu::TextureUsages,
     samples: u32,
+    most_samples: u32,
     /// Whether the room a table stands in is being drawn, which decides
     /// whether its own lamps are lit. See `vpw_table::light::Light::scenery`.
     pub room: bool,
@@ -176,14 +177,14 @@ impl Offscreen {
         // The same four-or-one the browser decides, asked of the same flags,
         // so a photograph is a photograph of what a player would get.
         let flags = adapter.get_texture_format_features(hdr).flags;
-        let samples = if flags.sample_count_supported(4) {
+        let most_samples = if flags.sample_count_supported(4) {
             4
         } else {
             1
         };
         let samples = asked
             .filter(|s| *s == 1 || (*s == 4 && flags.sample_count_supported(4)))
-            .unwrap_or(samples);
+            .unwrap_or(most_samples);
         eprintln!("offscreen MSAA {samples}x");
         let post = Post::new(&device, &queue, hdr, FORMAT, samples, width, height);
         let mut pipeline = TablePipeline::new(&device, &queue, hdr, samples);
@@ -214,6 +215,7 @@ impl Offscreen {
             hdr,
             hdr_usages,
             samples,
+            most_samples,
             room: false,
             flat: None,
             reflection_cache: Default::default(),
@@ -229,7 +231,7 @@ impl Offscreen {
                 &self.device,
                 &self.pipeline,
                 self.hdr,
-                self.samples,
+                [self.samples, self.most_samples],
             ));
         }
         self.reflection_cache.invalidate();
@@ -579,6 +581,13 @@ impl Offscreen {
                 flat.occupied(projection, self.dynamic.as_ref(), &self.flashers)
             });
         self.post.set_occupied(occupied, self.pipeline.clear);
+        let smoothed = self
+            .flat
+            .as_ref()
+            .filter(|_| self.samples == 1)
+            .zip(self.dynamic.as_ref())
+            .map(|(flat, dynamic)| flat.moving_areas(camera.view_projection(aspect), dynamic));
+        self.post.set_smoothed(smoothed.unwrap_or_default());
 
         let view = self
             .color
@@ -588,13 +597,19 @@ impl Offscreen {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("vpw-offscreen"),
             });
+        let behind = self.flat.as_ref().and_then(|flat| {
+            let projection = camera.view_projection(aspect);
+            flat.translucent_areas(projection, scene, self.dynamic.as_ref(), true)
+        });
+        let areas = self.post.transmission_areas(behind);
         crate::pass::draw_lights_only(
             &mut encoder,
             self.post.transmission_view(),
             &self.pipeline,
             &self.lights,
+            &areas,
         );
-        self.post.blur_transmission(&mut encoder);
+        self.post.blur_transmission(&mut encoder, &areas);
         // The probe is a whole extra pass over the scene, so it is not drawn
         // for a table that does not mirror. The original skips it the same way,
         // by never creating the probe (`RenderProbe::REFL_NONE`).

@@ -27,6 +27,8 @@ struct TransmissionCache {
     target: Option<wgpu::TextureView>,
     projection: vpw_math::Mat4,
     lamps: Vec<(usize, crate::lights::GpuLight)>,
+    /// The parts of the target that were drawn.
+    areas: Vec<[u32; 4]>,
     frames_since: u32,
 }
 
@@ -231,7 +233,7 @@ impl TableRenderer {
                 &self.gpu.device,
                 &self.pipeline,
                 self.gpu.hdr_format,
-                self.gpu.msaa_samples(self.gpu.hdr_format),
+                self.gpu.flat_samples(),
             ));
         }
         if let Some(flat) = &mut self.flat {
@@ -1467,16 +1469,11 @@ impl TableRenderer {
         Some([0., y, w as f32, bottom - y])
     }
 
-    pub fn render_frame(&mut self, ui: Option<&vpw_ui::Frame>) -> Result<bool, FrameError> {
-        // The aspect comes from the surface; the pixel sizes in the frame
-        // uniform come from the scene buffers, which the quality ladder may
-        // have shrunk — screen-space lookups live in those pixels.
-        let (sw, sh) = self.gpu.size();
-        if let Some(ui) = ui {
-            self.prepare_ui(ui);
-        }
-        let viewport = self.scene_viewport(ui);
-        let aspect = sw as f32 / viewport.map_or(sh as f32, |v| v[3]);
+    /// The aspect of the part of the screen the table is shown in, with the
+    /// backdrop laid out for it.
+    fn lay_out_for(&mut self, viewport: Option<[f32; 4]>) -> f32 {
+        let (width, height) = self.gpu.size();
+        let aspect = width as f32 / viewport.map_or(height as f32, |v| v[3]);
         if self
             .backdrop
             .as_ref()
@@ -1484,19 +1481,18 @@ impl TableRenderer {
         {
             self.layout_backdrop(aspect);
         }
-        let (w, h) = self.post.scene_size();
+        aspect
+    }
 
-        let Some(scene) = &self.scene else {
-            return self.gpu.render().map(|_| true);
-        };
+    fn draws_head(&self) -> bool {
+        self.view.draws_backbox() && !self.backdrop_hides_head(self.view)
+    }
 
-        let mut lighting = self.effective_lighting(&scene.lighting);
-
-        // The flat bake, a few photographs a frame, goes first: it writes
-        // frame uniforms and lamp levels of its own, and the live
-        // `set_frame` below takes the frame back afterwards.
-        let head = self.view.draws_backbox() && !self.backdrop_hides_head(self.view);
-        let room = matches!(self.view, crate::camera::View::Cabinet);
+    /// Takes up to `budget` of the photographs the flat engine still needs.
+    fn bake_flat(&mut self, aspect: f32, budget: usize) {
+        let head = self.draws_head();
+        let Some(scene) = &self.scene else { return };
+        let lighting = self.effective_lighting(&scene.lighting);
         if self.flat_on
             && let Some(flat) = &mut self.flat
             && !flat.ready()
@@ -1514,15 +1510,57 @@ impl TableRenderer {
                 self.camera.eye(),
                 &lighting,
                 head,
-                room,
+                matches!(self.view, crate::camera::View::Cabinet),
                 // Always with the playfield's mirror, whatever the governor
                 // decided for the live path: the probe's cost is per
                 // photograph here, not per frame, and the photographs are
                 // what the player will look at for the rest of the session.
                 true,
-                3,
+                budget,
             );
         }
+    }
+
+    /// Takes a few of the photographs the flat engine needs for this page, and
+    /// says whether there are more to take. For a host that would rather wait
+    /// than show the table drawn in full, which is slow, in the meantime.
+    pub fn photograph(&mut self, ui: Option<&vpw_ui::Frame>) -> bool {
+        const PHOTOGRAPHS: usize = 4;
+        if !self.flat_on || self.flat_active() {
+            return false;
+        }
+        let aspect = self.lay_out_for(self.scene_viewport(ui));
+        self.bake_flat(aspect, PHOTOGRAPHS);
+        // Nothing is presented, so nothing else holds back the queue.
+        if let Err(error) = self.gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
+            log::warn!("waiting for the photographs failed: {error}");
+        }
+        self.flat.as_ref().is_some_and(crate::flat::Flat::baking)
+    }
+
+    pub fn render_frame(&mut self, ui: Option<&vpw_ui::Frame>) -> Result<bool, FrameError> {
+        // The aspect comes from the surface; the pixel sizes in the frame
+        // uniform come from the scene buffers, which the quality ladder may
+        // have shrunk — screen-space lookups live in those pixels.
+        if let Some(ui) = ui {
+            self.prepare_ui(ui);
+        }
+        let viewport = self.scene_viewport(ui);
+        let aspect = self.lay_out_for(viewport);
+        // The flat bake, a few photographs a frame, goes first: it writes
+        // frame uniforms and lamp levels of its own, and the live
+        // `set_frame` below takes the frame back afterwards.
+        self.bake_flat(aspect, 3);
+        let (w, h) = self.post.scene_size();
+
+        let Some(scene) = &self.scene else {
+            return self.gpu.render().map(|_| true);
+        };
+
+        let mut lighting = self.effective_lighting(&scene.lighting);
+
+        let head = self.draws_head();
+        let room = matches!(self.view, crate::camera::View::Cabinet);
 
         // The frame's light lists, before any pass records. In the flat
         // path the bake above may have prepared a forced view; this puts the
@@ -1587,6 +1625,13 @@ impl TableRenderer {
             .filter(|_| self.flat_on && overlay.is_none_or(|o| o.is_empty()))
             .and_then(|flat| flat.occupied(projection, self.dynamic.as_ref(), &self.flashers));
         self.post.set_occupied(occupied, self.pipeline.clear);
+        let smoothed = self
+            .flat
+            .as_ref()
+            .filter(|_| self.flat_on && self.samples() == 1)
+            .zip(self.dynamic.as_ref())
+            .map(|(flat, dynamic)| flat.moving_areas(projection, dynamic));
+        self.post.set_smoothed(smoothed.unwrap_or_default());
 
         let frame = self.gpu.acquire()?;
         let Some(frame) = frame else { return Ok(false) };
@@ -1608,18 +1653,34 @@ impl TableRenderer {
             panel.draw(&self.gpu, ui, &mut encoder);
         }
         let target = self.post.transmission_view();
+        let behind = self
+            .flat
+            .as_ref()
+            .filter(|_| self.flat_on)
+            .and_then(|flat| {
+                flat.translucent_areas(projection, scene, self.dynamic.as_ref(), head)
+            });
+        let areas = self.post.transmission_areas(behind);
         let transmission = self.transmission.target.as_ref() != Some(target)
+            || self.transmission.areas != areas
             || self.transmission.projection != projection
             || ((!self.flat_active()
                 || self.transmission.frames_since >= FLAT_TRANSMISSION_FRAMES)
                 && self.transmission.lamps != self.lights.transmitted_lamps);
         self.transmission.frames_since = self.transmission.frames_since.saturating_add(1);
         if transmission {
-            crate::pass::draw_lights_only(&mut encoder, target, &self.pipeline, &self.lights);
-            self.post.blur_transmission(&mut encoder);
+            crate::pass::draw_lights_only(
+                &mut encoder,
+                target,
+                &self.pipeline,
+                &self.lights,
+                &areas,
+            );
+            self.post.blur_transmission(&mut encoder, &areas);
             self.transmission.target = Some(target.clone());
             self.transmission.projection = projection;
             self.transmission.frames_since = 0;
+            self.transmission.areas = areas;
             self.transmission
                 .lamps
                 .clone_from(&self.lights.transmitted_lamps);

@@ -1202,7 +1202,18 @@ impl Lights {
     /// lit insert goes through the light loop, and the light loop reads the
     /// environment map.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, frame: &wgpu::BindGroup) {
-        self.draw_segments(pass, frame, 0..self.segments.len());
+        self.draw_with(self, pass, frame);
+    }
+
+    /// The same through the pipelines of `other`, made for another number of
+    /// samples.
+    pub(crate) fn draw_with(
+        &self,
+        other: &Self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: &wgpu::BindGroup,
+    ) {
+        self.draw_segments_with(other, pass, frame, 0..self.segments.len());
     }
 
     pub(crate) fn layer_depths(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
@@ -1214,6 +1225,16 @@ impl Lights {
 
     pub(crate) fn draw_segments(
         &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: &wgpu::BindGroup,
+        segment_indices: impl Iterator<Item = usize>,
+    ) {
+        self.draw_segments_with(self, pass, frame, segment_indices);
+    }
+
+    fn draw_segments_with(
+        &self,
+        other: &Self,
         pass: &mut wgpu::RenderPass<'_>,
         frame: &wgpu::BindGroup,
         segment_indices: impl Iterator<Item = usize>,
@@ -1238,9 +1259,9 @@ impl Lights {
         for ((which, texel), range) in crate::pass::contiguous_draws(draws) {
             if previous != Some(which) {
                 pass.set_pipeline(match which {
-                    Which::Classic => &self.pipeline,
-                    Which::Texel => &self.texel,
-                    Which::Bulb => &self.bulb,
+                    Which::Classic => &other.pipeline,
+                    Which::Texel => &other.texel,
+                    Which::Bulb => &other.bulb,
                 });
                 previous = Some(which);
             }

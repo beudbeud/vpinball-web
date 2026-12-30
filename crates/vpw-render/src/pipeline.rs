@@ -72,6 +72,8 @@ pub struct TablePipeline {
     pub envmap: crate::env::EnvMap,
     pub mip_levels: u32,
     pub env_height: u32,
+    /// The brightest a reflection gets, or zero for no limit.
+    brightest_reflection: f32,
     /// What the table pass clears to: the room's tint, kept dim. What is
     /// behind a machine is the room it stands in, out of the light.
     pub clear: wgpu::Color,
@@ -559,6 +561,7 @@ impl TablePipeline {
                 Some(wgpu::Face::Back),
             ),
             depth_first: false,
+            brightest_reflection: 0.0,
             blended: make_with(
                 "vpw-transparent",
                 &shader,
@@ -629,6 +632,36 @@ impl TablePipeline {
             frame_buffer,
             frame_bind_group,
         }
+    }
+
+    /// Another of these with a frame of its own, for pictures of the same table
+    /// with another number of samples.
+    pub(crate) fn resampled(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        color_format: wgpu::TextureFormat,
+        samples: u32,
+        post: &crate::post::Post,
+    ) -> Self {
+        let mut other = Self::new(device, queue, color_format, samples);
+        other.gi_lightmap = self.gi_lightmap.clone();
+        other.gi_layers = self.gi_layers;
+        other.field_picture = self.field_picture.clone();
+        other.envmap = self.envmap.clone();
+        other.mip_levels = self.mip_levels;
+        other.env_height = self.env_height;
+        other.clear = self.clear;
+        // The glint on a rail is smaller than a pixel. Where one is caught it
+        // outshines the rail, which then looks like a string of beads.
+        other.brightest_reflection = 1.0;
+        other.set_probes(
+            device,
+            post.transmission_view(),
+            post.sampler(),
+            post.reflection_view(),
+        );
+        other
     }
 
     /// Uploads the frame block: camera plus the table's lighting. Out of all
@@ -823,6 +856,7 @@ impl TablePipeline {
         // stands *on* the table; the playfield itself, drawn into it, would
         // cover the lot.
         data.clip = [0.0, 0.0, 1.0, 0.0];
+        data.screen[2] = self.brightest_reflection;
         // Nothing reflects inside a reflection.
         data.mirror[3] = 0.0;
         // The eye moves with the world, or the specular in the reflection comes

@@ -516,6 +516,22 @@ impl DynamicParts {
             .map(|part| crate::flat::moved_box(part.bounds, part.written))
     }
 
+    /// The same around those that light from behind shows through.
+    pub(crate) fn translucent_boxes(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.parts
+            .iter()
+            .filter(|part| part.visible && part.index_count != 0)
+            .filter(|part| part.transparent && part.layer.is_none())
+            .map(|part| crate::flat::moved_box(part.bounds, part.written))
+    }
+
+    /// The same around those that cannot be seen through.
+    pub(crate) fn solid_boxes(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        (0..self.parts.len())
+            .filter(|&index| self.looks(index).is_some())
+            .map(|index| self.drawn_box(index))
+    }
+
     pub(crate) fn reflected_parts(
         &self,
     ) -> impl Iterator<Item = ((Vec3, Vec3), Option<(Mat4, u32)>)> + '_ {

@@ -681,6 +681,10 @@ fn shade_surface(in : VsOut, read_only_depth : bool) -> vec4<f32> {
         color = color + facing * strength * mirrored;
     }
 
+    if (frame.screen.z > 0.0) {
+        color = min(color, vec3<f32>(frame.screen.z));
+    }
+
     // Linear, and deliberately with no ceiling on it. The tone mapping happens
     // once at the end, in `post.wgsl`, after the bloom pass has had a chance to
     // catch whatever overshoots — which is the order the original works in and

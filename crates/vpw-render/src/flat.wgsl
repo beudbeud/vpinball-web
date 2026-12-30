@@ -6,8 +6,7 @@
 //
 // Two bind group layouts share this module. The live one carries the baked
 // base, its depth and the sprite atlas; the bake one carries the freshly lit
-// photograph, the base to subtract, and the little uniform that maps an atlas
-// slot back onto the screen.
+// photograph and the base to subtract.
 
 struct VsOut {
     @builtin(position) clip : vec4<f32>,
@@ -96,21 +95,13 @@ fn fs_layer(in : LayerOut) -> @location(0) vec4<f32> {
 
 // ---- the bake --------------------------------------------------------------
 
-struct Slot {
-    // Screen uv of the photographed rect: origin, then size.
-    origin : vec4<f32>,
-    // xy = the slot's top-left in atlas pixels, zw = uv-per-atlas-pixel.
-    step   : vec4<f32>,
-};
-
-// Bindings 4-7, not 0-3: the live half above already claims those, and two
+// Bindings 4-6, not 0-3: the live half above already claims those, and two
 // module-scope variables on one binding point — even in entry points that
 // never meet — is something the browser's compiler refuses and the native
 // one does not.
 @group(0) @binding(4) var bake_samp : sampler;
 @group(0) @binding(5) var lit_tex : texture_2d<f32>;
 @group(0) @binding(6) var dark_tex : texture_2d<f32>;
-@group(0) @binding(7) var<uniform> slot : Slot;
 
 // The base photograph moved into its keeping texture. A render rather than a
 // copy, because the HDR buffer it comes from was not created copyable.
@@ -119,14 +110,28 @@ fn fs_blit(in : VsOut) -> @location(0) vec4<f32> {
     return textureSampleLevel(lit_tex, bake_samp, in.uv, 0.0);
 }
 
+// `vs_layer` the other way round: from the screen into the atlas slot.
+@vertex
+fn vs_slot(in : LayerIn) -> VsOut {
+    let k = vec2<f32>(
+        f32(in.corner == 1u || in.corner == 2u || in.corner == 4u),
+        f32(in.corner == 2u || in.corner == 4u || in.corner == 5u),
+    );
+    let slot = mix(in.uv_rect.xy, in.uv_rect.zw, vec2<f32>(k.x, 1.0 - k.y));
+    let screen = mix(in.rect.xy, in.rect.zw, k);
+    var out : VsOut;
+    out.clip = vec4<f32>(slot * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
+    out.uv = screen * vec2<f32>(0.5, -0.5) + 0.5;
+    return out;
+}
+
 // The lamp itself: everything this photograph shows that the dark one does
 // not. Negative where the lamp *darkens* — a modulating bulb halo does — and
 // the additive replay subtracts there, which is the point of keeping the
 // difference in a float texture.
 @fragment
 fn fs_diff(in : VsOut) -> @location(0) vec4<f32> {
-    let uv = slot.origin.xy + (in.clip.xy - slot.step.xy) * slot.step.zw * slot.origin.zw;
-    let lit = textureSampleLevel(lit_tex, bake_samp, uv, 0.0);
-    let dark = textureSampleLevel(dark_tex, bake_samp, uv, 0.0);
+    let lit = textureSampleLevel(lit_tex, bake_samp, in.uv, 0.0);
+    let dark = textureSampleLevel(dark_tex, bake_samp, in.uv, 0.0);
     return vec4<f32>(lit.rgb - dark.rgb, 1.0);
 }

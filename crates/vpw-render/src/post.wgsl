@@ -168,12 +168,47 @@ fn narrow_v(in : VsOut) -> @location(0) vec4<f32> {
 // here because it is writing to a plain buffer.
 @fragment
 fn composite(in : VsOut) -> @location(0) vec4<f32> {
-    var c = textureSample(source, samp, in.uv).rgb;
+    return on_screen(textureSampleLevel(source, samp, in.uv, 0.0).rgb, in.uv);
+}
+
+fn on_screen(scene : vec3<f32>, uv : vec2<f32>) -> vec4<f32> {
+    var c = scene;
     if (post.texel.z > 0.0) {
-        c *= ambient_visibility(in.uv);
+        c *= ambient_visibility(uv);
     }
     if (post.params.z != 0.0) {
-        c += textureSample(overlay, samp, in.uv).rgb;
+        c += textureSampleLevel(overlay, samp, uv, 0.0).rgb;
     }
     return vec4<f32>(map_scene(c * post.params.y, u32(post.params.w)), 1.0);
+}
+
+// How bright a pixel of the scene looks, from none to one.
+fn brightness(uv : vec2<f32>) -> f32 {
+    let light = dot(textureSampleLevel(source, samp, uv, 0.0).rgb,
+                    vec3<f32>(0.299, 0.587, 0.114) * post.params.y);
+    return light / (1.0 + light);
+}
+
+// The composite with stairs smoothed out, for pieces drawn with one sample in
+// each pixel. The short half of FXAA, by Timothy Lottes: blur along an edge
+// and never across it.
+@fragment
+fn composite_smoothed(in : VsOut) -> @location(0) vec4<f32> {
+    let d = post.texel.xy;
+    let nw = brightness(in.uv - d);
+    let ne = brightness(in.uv + vec2<f32>(d.x, -d.y));
+    let sw = brightness(in.uv + vec2<f32>(-d.x, d.y));
+    let se = brightness(in.uv + d);
+    let most = max(max(nw, ne), max(sw, se));
+    let least = min(min(nw, ne), min(sw, se));
+    var along = vec2<f32>(0.0);
+    if (most - least > max(0.03, most * 0.125)) {
+        along = vec2<f32>(sw + se - nw - ne, nw + sw - ne - se);
+        let calm = (nw + ne + sw + se) * 0.03125 + 0.0078125;
+        along = clamp(along / (min(abs(along.x), abs(along.y)) + calm),
+                      vec2<f32>(-1.25), vec2<f32>(1.25)) * d;
+    }
+    let mixed = 0.5 * (textureSampleLevel(source, samp, in.uv - along, 0.0).rgb
+                     + textureSampleLevel(source, samp, in.uv + along, 0.0).rgb);
+    return on_screen(mixed, in.uv);
 }

@@ -59,6 +59,7 @@ pub fn draw_lights_only(
     target: &wgpu::TextureView,
     pipeline: &TablePipeline,
     lights: &Lights,
+    areas: &[[u32; 4]],
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("vpw-transmitted-light"),
@@ -77,7 +78,10 @@ pub fn draw_lights_only(
         })],
         ..Default::default()
     });
-    lights.draw_flat(&mut pass, &pipeline.light_frame_bind_group);
+    for &[x, y, width, height] in areas {
+        pass.set_scissor_rect(x, y, width, height);
+        lights.draw_flat(&mut pass, &pipeline.light_frame_bind_group);
+    }
 }
 
 /// The table upside down, into the reflection probe.

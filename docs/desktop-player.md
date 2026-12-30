@@ -113,9 +113,11 @@ computer and `--profile standard` turns them off.
 
 The profile also turns on the flat renderer: the fixed parts of the table are
 photographed once, with one layer per lamp, and only what moves is drawn live.
-Each photograph is the mean of four, a fraction of a pixel apart, which smooths
-the table without multisampling. They are taken again after a change of view, and
-the picture is slow meanwhile. The resolution stays at 100 %; `"adaptive": true`
+The photographs are multisampled, which smooths the table at no cost while it is
+played, and what moves over them has its edges smoothed on the way to the
+screen. They are taken while the loading screen is up, and again after a change
+of view, when the picture stands still meanwhile: about five seconds for the 125
+lamps of Daft Punk on a Raspberry Pi 5. The resolution stays at 100 %; `"adaptive": true`
 lets slow frames lower it. A `"flat": false` in `settings.json` or in the
 table's file goes over it.
 

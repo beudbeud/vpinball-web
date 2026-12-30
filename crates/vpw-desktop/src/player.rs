@@ -605,6 +605,11 @@ impl Player {
         self.refresh_score_overlay(now_ms);
         self.refresh_stats(now_ms);
         let overlay = self.interface.page.as_ref().map(|page| &page.frame);
+        if self.renderer.photograph(overlay) {
+            // The loading screen stays up, and the game waits with it.
+            self.hold_clock();
+            return false;
+        }
         let presented = self
             .renderer
             .render_frame(overlay)

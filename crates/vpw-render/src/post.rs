@@ -66,6 +66,9 @@ pub fn hdr_format(adapter: &wgpu::Adapter) -> wgpu::TextureFormat {
 /// How much smaller the blur buffers are, in each direction.
 const DOWNSCALE: u32 = 4;
 
+/// How far the blur carries transmitted light, in pixels of the scene.
+pub(crate) const TRANSMISSION_SPREAD: u32 = 10 * DOWNSCALE;
+
 /// How much smaller the reflection probe is. See [`Post::targets`].
 const REFLECTION_DOWNSCALE: u32 = 2;
 
@@ -206,6 +209,9 @@ pub struct Post {
     narrow_h: wgpu::RenderPipeline,
     narrow_v: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
+    composite_smoothed: wgpu::RenderPipeline,
+    /// See [`Post::set_smoothed`].
+    smoothed: Vec<[u32; 4]>,
     /// See [`Post::set_occupied`].
     occupied: Option<[u32; 4]>,
     /// What the scene is cleared to.
@@ -406,6 +412,12 @@ impl Post {
             narrow_h: make("vpw-post-narrow-h", "narrow_h", format),
             narrow_v: make("vpw-post-narrow-v", "narrow_v", format),
             composite: make("vpw-post-composite", "composite", output_format),
+            composite_smoothed: make(
+                "vpw-post-composite-smoothed",
+                "composite_smoothed",
+                output_format,
+            ),
+            smoothed: Vec::new(),
             occupied: None,
             empty: wgpu::Color::BLACK,
             layout,
@@ -719,6 +731,11 @@ impl Post {
         self.empty = empty;
     }
 
+    /// The pixels of the scene whose edges are smoothed on the way out.
+    pub(crate) fn set_smoothed(&mut self, areas: Vec<[u32; 4]>) {
+        self.smoothed = areas;
+    }
+
     /// The color of the empty part of the output.
     fn empty_output(&self) -> wgpu::Color {
         let wgpu::Color { r, g, b, .. } = self.empty;
@@ -791,6 +808,45 @@ impl Post {
         pass.draw(0..3, 0..1);
     }
 
+    /// The same for a few areas of the target. The rest is cleared.
+    fn quads(
+        encoder: &mut wgpu::CommandEncoder,
+        label: &str,
+        target: &wgpu::TextureView,
+        pipeline: &wgpu::RenderPipeline,
+        bind: &wgpu::BindGroup,
+        areas: &[[u32; 4]],
+    ) {
+        let mut pass = Self::begin(encoder, label, target, None, None, wgpu::Color::TRANSPARENT);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        for &[x, y, width, height] in areas {
+            pass.set_scissor_rect(x, y, width, height);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    /// All of the transmitted light, or the part of it behind these pixels of
+    /// the scene, with what the blur brings in from around them.
+    pub(crate) fn transmission_areas(&self, behind: Option<Vec<[u32; 4]>>) -> Vec<[u32; 4]> {
+        let small = (self.transmission.width, self.transmission.height);
+        let Some(behind) = behind else {
+            return vec![[0, 0, small.0, small.1]];
+        };
+        let scene = self.scene_size();
+        let spread = TRANSMISSION_SPREAD;
+        let grown = |[x, y, width, height]: [u32; 4]| {
+            let (left, top) = (x.saturating_sub(spread), y.saturating_sub(spread));
+            let right = (x + width + spread).min(scene.0);
+            let bottom = (y + height + spread).min(scene.1);
+            [left, top, right - left, bottom - top]
+        };
+        behind
+            .into_iter()
+            .map(|area| scaled_area(grown(area), scene, small))
+            .collect()
+    }
+
     fn begin<'pass>(
         encoder: &'pass mut wgpu::CommandEncoder,
         label: &str,
@@ -825,20 +881,22 @@ impl Post {
     /// (`Renderer.cpp:1510`) — narrower than the bloom's, because this is light
     /// spreading a few millimetres through a piece of plastic and not a
     /// highlight blooming across the glass.
-    pub fn blur_transmission(&self, encoder: &mut wgpu::CommandEncoder) {
-        Self::quad(
+    pub fn blur_transmission(&self, encoder: &mut wgpu::CommandEncoder, areas: &[[u32; 4]]) {
+        Self::quads(
             encoder,
             "vpw-transmission-h",
             &self.scratch.view,
             &self.narrow_h,
             self.from_transmission.as_ref().expect("built on resize"),
+            areas,
         );
-        Self::quad(
+        Self::quads(
             encoder,
             "vpw-transmission-v",
             &self.transmission.view,
             &self.narrow_v,
             self.from_scratch.as_ref().expect("built on resize"),
+            areas,
         );
     }
 
@@ -902,7 +960,21 @@ impl Post {
             pass.set_scissor_rect(x, y, width, height);
         }
         pass.draw(0..3, 0..1);
-        if occupied.is_some() {
+        let smoothed: &[_] = if viewport.is_none() {
+            &self.smoothed
+        } else {
+            &[]
+        };
+        if !smoothed.is_empty() {
+            pass.set_pipeline(&self.composite_smoothed);
+        }
+        for &area in smoothed {
+            let scene = (self.hdr.width, self.hdr.height);
+            let [x, y, width, height] = scaled_area(area, scene, self.full);
+            pass.set_scissor_rect(x, y, width, height);
+            pass.draw(0..3, 0..1);
+        }
+        if occupied.is_some() || !smoothed.is_empty() {
             pass.set_scissor_rect(0, 0, self.full.0, self.full.1);
         }
         pass

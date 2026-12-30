@@ -388,6 +388,8 @@ fn toy_place(at: Vec3) -> Mat4 {
 /// still for long enough yet.
 #[test]
 fn what_keeps_still_looks_the_same_from_a_picture() {
+    // One device at a time: some drivers crash when several are made at once.
+    let _others = gpu();
     let gpu = pollster::block_on(Offscreen::with_samples(W, H, Some(1)));
     let Ok(mut gpu) = gpu else { return };
     let mut scene = floor_with_lamp();
@@ -456,4 +458,69 @@ fn what_keeps_still_looks_the_same_from_a_picture() {
     dynamic.set_ball_transform(&gpu.queue, 0, Some(ball));
     gpu.render(&uploaded, &camera);
     assert_eq!(gpu.flat_savings().0, 1, "the ball is next to one of them");
+}
+
+/// Every lamp has its own place in the atlas.
+#[test]
+fn two_lamps_switch_on_their_own() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut scene = floor_with_lamp();
+    let mut lamps = Vec::new();
+    for (index, x) in [-350.0, 350.0].into_iter().enumerate() {
+        let mut lamp = scene.lights[0].clone();
+        lamp.name = format!("Lamp{index}");
+        lamp.center.x = x;
+        lamp.vertices.iter_mut().for_each(|vertex| vertex[0] += x);
+        lamps.push(lamp);
+    }
+    scene.lights = lamps;
+    let camera = top_down();
+    let uploaded = gpu.upload(&scene);
+    gpu.upload_lights(&scene);
+    gpu.set_bloom(0.0);
+    let mut frames = |flat: bool| {
+        if flat {
+            gpu.flat_on(&uploaded, &camera);
+        }
+        [(1.0, 0.0), (0.0, 1.0)].map(|(left, right)| {
+            gpu.lights.set_state(0, left, 1.0);
+            gpu.lights.set_state(1, right, 1.0);
+            gpu.render(&uploaded, &camera)
+        })
+    };
+    let real = frames(false);
+    let flat = frames(true);
+    gpu.flat_off();
+    assert!(mean_diff(&real[0], &real[1]) > 1.0, "the lamps must matter");
+    for (real, flat) in real.iter().zip(&flat) {
+        let diff = mean_diff(real, flat);
+        assert!(diff < 0.5, "mean difference {diff:.3}");
+    }
+}
+
+/// With one sample in each pixel a moving piece has stairs for edges, which
+/// the way to the screen makes up for.
+#[test]
+fn a_moving_piece_has_smooth_edges() {
+    let _others = gpu();
+    let camera = top_down();
+    let mut pictures = Vec::new();
+    for (samples, flat) in [(4, true), (1, false), (1, true)] {
+        let gpu = pollster::block_on(Offscreen::with_samples(W, H, Some(samples)));
+        let Ok(mut gpu) = gpu else { return };
+        let scene = floor_with_lamp();
+        let uploaded = gpu.upload(&scene);
+        gpu.upload_lights(&scene);
+        gpu.upload_dynamic(&scene, &[toy(Vec3::new(-250.0, 0.0, 100.0))]);
+        gpu.set_bloom(0.0);
+        let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+        dynamic.set_part_tint(&gpu.queue, 0, [6.0, 6.0, 6.0]);
+        if flat {
+            gpu.flat_on(&uploaded, &camera);
+        }
+        pictures.push(gpu.render(&uploaded, &camera));
+    }
+    let [fine, stairs, smoothed] = [0, 1, 2].map(|i| &pictures[i]);
+    let (before, after) = (mean_diff(fine, stairs), mean_diff(fine, smoothed));
+    assert!(after < before * 0.7, "{before:.3} before, {after:.3} after");
 }

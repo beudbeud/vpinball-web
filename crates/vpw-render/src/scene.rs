@@ -75,6 +75,20 @@ pub struct GpuMaterial {
 }
 
 impl GpuMaterial {
+    /// The colour and brightness of a layer of light.
+    pub(crate) fn set_layer(&mut self, color: [f32; 3], alpha: f32) {
+        self.base_color = [color[0] * alpha, color[1] * alpha, color[2] * alpha, alpha];
+    }
+
+    pub(crate) fn set_surface_effects(&mut self, strength: f32, light: [f32; 4]) {
+        if strength > 0.0 {
+            self.blend[3] = strength;
+        }
+        if light[3] > 0.0 {
+            self.shadow_light = light;
+        }
+    }
+
     /// Builds the block from what `Material::shader_inputs` resolves.
     pub(crate) fn from_inputs(
         i: &vpw_table::geometry::ShaderInputs,
@@ -528,11 +542,9 @@ impl GpuScene {
                 continue;
             }
 
-            let slot = material_slot_cached(
+            let mut resolved = resolve_material(
                 device,
                 queue,
-                layout,
-                if key.clamp { &clamped } else { &sampler },
                 &white,
                 scene.material(&key.material),
                 scene.image(&key.image),
@@ -540,12 +552,11 @@ impl GpuScene {
                 key.disable_lighting.map(f32::from_bits),
                 &mut images.textures,
             );
-            set_surface_effects(
-                queue,
-                &slot.uniform,
+            resolved.data.set_surface_effects(
                 f32::from_bits(key.probe_strength),
                 key.shadow_light.map(f32::from_bits),
             );
+            let slot = resolved.bind(device, layout, if key.clamp { &clamped } else { &sampler });
             if slot.textured {
                 textures += 1;
             }
@@ -726,8 +737,7 @@ pub struct MaterialSlot {
     pub redrawn: Option<wgpu::Texture>,
     /// The uniform the bind group points at. Kept so a caller whose material
     /// changes while the table runs can rewrite it in place rather than
-    /// rebuild the group — which is every additive layer, sixty times a
-    /// second. See [`crate::dynamic::DynamicParts::relight`].
+    /// rebuild the group.
     pub uniform: wgpu::Buffer,
 }
 
@@ -817,6 +827,66 @@ pub fn material_slot_cached(
     disable_lighting: [f32; 2],
     cache: &mut TextureCache,
 ) -> MaterialSlot {
+    resolve_material(
+        device,
+        queue,
+        fallback,
+        material,
+        image,
+        playfield,
+        disable_lighting,
+        cache,
+    )
+    .bind(device, layout, sampler)
+}
+
+/// What a material and an image come down to, not yet bound to anything.
+pub(crate) struct ResolvedMaterial {
+    pub data: GpuMaterial,
+    pub view: wgpu::TextureView,
+    textured: bool,
+    redrawn: Option<wgpu::Texture>,
+}
+
+impl ResolvedMaterial {
+    fn bind(
+        self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+    ) -> MaterialSlot {
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vpw-material"),
+            contents: bytemuck::bytes_of(&self.data),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        MaterialSlot {
+            bind_group: material_binding(
+                device,
+                layout,
+                uniform.as_entire_binding(),
+                &self.view,
+                sampler,
+            ),
+            uniform,
+            view: self.view,
+            textured: self.textured,
+            redrawn: self.redrawn,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_material(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    fallback: &wgpu::TextureView,
+    material: Option<&vpw_table::geometry::Material>,
+    image: Option<&vpw_table::geometry::Image>,
+    playfield: bool,
+    disable_lighting: [f32; 2],
+    cache: &mut TextureCache,
+) -> ResolvedMaterial {
     let uploaded = image.and_then(|i| upload_texture(device, queue, i, cache));
     let redrawn = match (image, uploaded.as_ref()) {
         (Some(i), Some((tex, _))) if i.redrawn => Some(tex.clone()),
@@ -870,16 +940,9 @@ pub fn material_slot_cached(
     // argument here and part of the batch key.
     data.blend[0] = disable_lighting[0];
     data.blend[2] = disable_lighting[1];
-    let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("vpw-material"),
-        contents: bytemuck::bytes_of(&data),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    });
-
-    MaterialSlot {
-        uniform: uniform.clone(),
-        view: view.clone(),
-        bind_group: material_binding(device, layout, &uniform, &view, sampler),
+    ResolvedMaterial {
+        data,
+        view,
         textured,
         redrawn,
     }
@@ -888,7 +951,7 @@ pub fn material_slot_cached(
 pub(crate) fn material_binding(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    uniform: &wgpu::Buffer,
+    uniform: wgpu::BindingResource<'_>,
     view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
@@ -898,7 +961,7 @@ pub(crate) fn material_binding(
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: uniform.as_entire_binding(),
+                resource: uniform,
             },
             wgpu::BindGroupEntry {
                 binding: 1,
@@ -943,28 +1006,9 @@ pub fn white_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Textur
 /// (`primitive.cpp:1170`). Keep the unshaded tag for older benchmark shaders.
 pub fn additive_material(color: [f32; 3], alpha: f32) -> GpuMaterial {
     let mut data = GpuMaterial::from_inputs(&Default::default(), true, -1.0);
-    data.base_color = [color[0] * alpha, color[1] * alpha, color[2] * alpha, alpha];
+    data.set_layer(color, alpha);
     data.extra[3] = 4.0;
     data
-}
-
-pub(crate) fn set_surface_effects(
-    queue: &wgpu::Queue,
-    uniform: &wgpu::Buffer,
-    strength: f32,
-    light: [f32; 4],
-) {
-    if strength > 0.0 {
-        let offset = std::mem::offset_of!(GpuMaterial, blend) + 3 * size_of::<f32>();
-        queue.write_buffer(uniform, offset as u64, bytemuck::bytes_of(&strength));
-    }
-    if light[3] > 0.0 {
-        queue.write_buffer(
-            uniform,
-            std::mem::offset_of!(GpuMaterial, shadow_light) as u64,
-            bytemuck::bytes_of(&light),
-        );
-    }
 }
 
 /// What [`really_has_alpha`] answered, by image name.

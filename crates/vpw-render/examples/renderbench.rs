@@ -112,7 +112,7 @@ fn main() {
             gpu.dynamic
                 .as_mut()
                 .unwrap()
-                .set_ball_transform(&gpu.queue, 0, Some(position(n)));
+                .set_ball_transform(0, Some(position(n)));
             references.push((position(n), gpu.render(&uploaded, &camera)));
         }
         eprintln!(
@@ -126,7 +126,7 @@ fn main() {
                 gpu.dynamic
                     .as_mut()
                     .unwrap()
-                    .set_ball_transform(&gpu.queue, 0, Some(*ball));
+                    .set_ball_transform(0, Some(*ball));
                 let pixels = gpu.render(&uploaded, &camera);
                 assert!(pixels == *expected, "{name} changed the reference image");
             }
@@ -143,7 +143,7 @@ fn main() {
             gpu.dynamic
                 .as_mut()
                 .unwrap()
-                .set_ball_transform(&gpu.queue, 0, Some(position(n)));
+                .set_ball_transform(0, Some(position(n)));
             let pixels = gpu.render(&uploaded, &camera);
             let file = dir.join(format!("{name}.{n}.png"));
             image::save_buffer(file, &pixels, w, h, image::ColorType::Rgba8).unwrap();
@@ -161,7 +161,7 @@ fn main() {
                 gpu.dynamic
                     .as_mut()
                     .unwrap()
-                    .set_ball_transform(&gpu.queue, 0, Some(position(n)));
+                    .set_ball_transform(0, Some(position(n)));
                 let image = gpu.render(&uploaded, &camera);
                 if cache {
                     let different = image
@@ -188,7 +188,7 @@ fn main() {
                 gpu.dynamic
                     .as_mut()
                     .unwrap()
-                    .set_ball_transform(&gpu.queue, 0, Some(position(n)));
+                    .set_ball_transform(0, Some(position(n)));
                 gpu.draw_only(&uploaded, &camera, |_| true);
                 gpu.device
                     .poll(wgpu::PollType::wait_indefinitely())

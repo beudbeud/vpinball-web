@@ -1529,6 +1529,7 @@ impl TableRenderer {
         if !self.flat_on || self.flat_active() {
             return false;
         }
+        self.flush_parts();
         let aspect = self.lay_out_for(self.scene_viewport(ui));
         self.bake_flat(aspect, PHOTOGRAPHS);
         // Nothing is presented, so nothing else holds back the queue.
@@ -1538,6 +1539,12 @@ impl TableRenderer {
         self.flat.as_ref().is_some_and(crate::flat::Flat::baking)
     }
 
+    fn flush_parts(&mut self) {
+        if let Some(dynamic) = &mut self.dynamic {
+            dynamic.flush(&self.gpu.queue);
+        }
+    }
+
     pub fn render_frame(&mut self, ui: Option<&vpw_ui::Frame>) -> Result<bool, FrameError> {
         // The aspect comes from the surface; the pixel sizes in the frame
         // uniform come from the scene buffers, which the quality ladder may
@@ -1545,6 +1552,7 @@ impl TableRenderer {
         if let Some(ui) = ui {
             self.prepare_ui(ui);
         }
+        self.flush_parts();
         let viewport = self.scene_viewport(ui);
         let aspect = self.lay_out_for(viewport);
         // The flat bake, a few photographs a frame, goes first: it writes

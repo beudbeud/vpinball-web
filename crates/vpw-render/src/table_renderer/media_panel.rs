@@ -142,7 +142,7 @@ impl TableRenderer {
         scene.bind_groups[glass.binding] = scene::material_binding(
             device,
             &self.pipeline.material_layout,
-            &uniform,
+            uniform.as_entire_binding(),
             &target,
             &scene::clamped_sampler(device),
         );

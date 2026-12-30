@@ -198,7 +198,7 @@ fn upward_facing_apron_occludes_the_return_but_leaves_the_shooter_lane_open() {
         gpu.dynamic
             .as_mut()
             .unwrap()
-            .set_ball_transform(&gpu.queue, 0, Some(ball_at(x, 0., 65.)));
+            .set_ball_transform(0, Some(ball_at(x, 0., 65.)));
         let pixels = changed(&empty, &gpu.render(&uploaded, &camera));
         if x < 140. {
             assert!(
@@ -228,7 +228,7 @@ fn a_ball_shows_up_on_the_table() {
     gpu.dynamic
         .as_mut()
         .unwrap()
-        .set_ball_transform(&gpu.queue, 0, Some(ball_at(0.0, 0.0, 150.0)));
+        .set_ball_transform(0, Some(ball_at(0.0, 0.0, 150.0)));
     let with_ball = gpu.render(&uploaded, &camera);
 
     let px = changed(&empty, &with_ball);
@@ -262,13 +262,10 @@ fn a_hidden_ball_draws_nothing() {
     gpu.dynamic
         .as_mut()
         .unwrap()
-        .set_ball_transform(&gpu.queue, 0, Some(ball_at(0.0, 0.0, 150.0)));
+        .set_ball_transform(0, Some(ball_at(0.0, 0.0, 150.0)));
     let shown = gpu.render(&uploaded, &camera);
 
-    gpu.dynamic
-        .as_mut()
-        .unwrap()
-        .set_ball_transform(&gpu.queue, 0, None);
+    gpu.dynamic.as_mut().unwrap().set_ball_transform(0, None);
     let hidden_again = gpu.render(&uploaded, &camera);
 
     assert!(
@@ -297,20 +294,16 @@ fn every_ball_slot_draws_on_its_own() {
     let empty = gpu.render(&uploaded, &camera);
 
     for slot in 0..vpw_render::MAX_BALLS {
-        gpu.dynamic.as_mut().unwrap().set_ball_transform(
-            &gpu.queue,
-            slot,
-            Some(ball_at(0.0, 0.0, 120.0)),
-        );
+        gpu.dynamic
+            .as_mut()
+            .unwrap()
+            .set_ball_transform(slot, Some(ball_at(0.0, 0.0, 120.0)));
         let one = gpu.render(&uploaded, &camera);
         assert!(
             !changed(&empty, &one).is_empty(),
             "ball slot {slot} does not draw"
         );
-        gpu.dynamic
-            .as_mut()
-            .unwrap()
-            .set_ball_transform(&gpu.queue, slot, None);
+        gpu.dynamic.as_mut().unwrap().set_ball_transform(slot, None);
     }
 }
 
@@ -327,11 +320,10 @@ fn moving_a_ball_moves_its_pixels() {
     let empty = gpu.render(&uploaded, &camera);
 
     let mut shot = |x: f32| {
-        gpu.dynamic.as_mut().unwrap().set_ball_transform(
-            &gpu.queue,
-            0,
-            Some(ball_at(x, 0.0, 120.0)),
-        );
+        gpu.dynamic
+            .as_mut()
+            .unwrap()
+            .set_ball_transform(0, Some(ball_at(x, 0.0, 120.0)));
         let img = gpu.render(&uploaded, &camera);
         centre_of_change(&empty, &img).expect("the ball has to show up somewhere")
     };
@@ -383,7 +375,6 @@ fn a_table_piece_is_drawn_from_its_own_matrix() {
 
     // Now move it to the other side through its matrix.
     gpu.dynamic.as_mut().unwrap().set_part_transform(
-        &gpu.queue,
         0,
         Mat4::from_translation(Vec3::new(300.0, 0.0, 150.0)) * local,
     );
@@ -472,14 +463,14 @@ fn an_hdr_atlas_preserves_overbright_channels_and_live_tint() {
     gpu.dynamic
         .as_mut()
         .unwrap()
-        .set_part_appearance(&gpu.queue, 0, 0.5, 1.0);
+        .set_part_appearance(0, 0.5, 1.0);
     let lit = gpu.render(&uploaded, &top_down());
     let rgb = &lit[center..center + 3];
     assert!(rgb[0] > rgb[1] && rgb[1] > rgb[2], "HDR channels {rgb:?}");
     gpu.dynamic
         .as_mut()
         .unwrap()
-        .set_part_tint(&gpu.queue, 0, [0.0, 1.0, 0.0]);
+        .set_part_tint(0, [0.0, 1.0, 0.0]);
     let green = gpu.render(&uploaded, &top_down());
     assert!(green[center] < green[center + 1]);
     assert!(green[center + 2] < green[center + 1]);
@@ -508,9 +499,9 @@ fn a_baked_surface_can_occlude_a_later_light_map_behind_it() {
         let lamp = light_layer("Lamp", None);
         gpu.upload_dynamic(&scene, &[surface, lamp]);
         let parts = gpu.dynamic.as_mut().unwrap();
-        parts.set_part_appearance(&gpu.queue, 0, opacity, 1.0);
-        parts.set_part_tint(&gpu.queue, 0, [0.0, 1.0, 0.0]);
-        parts.set_part_tint(&gpu.queue, 1, [1.0, 0.0, 0.0]);
+        parts.set_part_appearance(0, opacity, 1.0);
+        parts.set_part_tint(0, [0.0, 1.0, 0.0]);
+        parts.set_part_tint(1, [1.0, 0.0, 0.0]);
         let frame = gpu.render(&uploaded, &top_down());
         let center = ((H / 2 * W) + W / 2) as usize * 4;
         [frame[center], frame[center + 1]]
@@ -560,7 +551,7 @@ fn swapping_a_primitive_image_preserves_appearance_and_changes_alpha_test() {
     gpu.dynamic
         .as_mut()
         .unwrap()
-        .set_part_appearance(&gpu.queue, 0, 0.6, 1.0);
+        .set_part_appearance(0, 0.6, 1.0);
     let red = gpu.render(&uploaded, &camera);
     let mut draw = |name: &str| {
         let parts = gpu.dynamic.as_mut().unwrap();
@@ -590,7 +581,7 @@ fn primitive_opacity_fades_the_mesh_and_restores_opaque_depth_writes() {
     gpu.upload_dynamic(&scene, &[panel]);
     let mut draw = |alpha| {
         let parts = gpu.dynamic.as_mut().unwrap();
-        parts.set_part_appearance(&gpu.queue, 0, alpha, 1.0);
+        parts.set_part_appearance(0, alpha, 1.0);
         assert_eq!(parts.any(true), alpha < 1.0);
         gpu.render(&uploaded, &camera)
     };
@@ -615,7 +606,7 @@ fn black_additive_tint_skips_the_layer_until_its_color_returns() {
     gpu.upload_dynamic(&scene, &[light_layer("Map", None)]);
     let mut paint = |tint| {
         let parts = gpu.dynamic.as_mut().unwrap();
-        parts.set_part_tint(&gpu.queue, 0, tint);
+        parts.set_part_tint(0, tint);
         gpu.render(&uploaded, &camera)
     };
     let bright = paint([1.0; 3]);
@@ -636,17 +627,11 @@ fn a_layer_of_light_adds_to_the_table_rather_than_covering_it() {
     gpu.upload_dynamic(&scene, &parts);
 
     // Its lamp is off, so there is nothing to add and nothing is drawn.
-    gpu.dynamic
-        .as_mut()
-        .unwrap()
-        .set_layer_level(&gpu.queue, 0, 0.0);
+    gpu.dynamic.as_mut().unwrap().set_layer_level(0, 0.0);
     let dark = gpu.render(&uploaded, &camera);
 
     // And on.
-    gpu.dynamic
-        .as_mut()
-        .unwrap()
-        .set_layer_level(&gpu.queue, 0, 1.0);
+    gpu.dynamic.as_mut().unwrap().set_layer_level(0, 1.0);
     let lit = gpu.render(&uploaded, &camera);
 
     let px = changed(&dark, &lit);
@@ -692,10 +677,7 @@ fn a_layer_follows_its_lamp() {
     gpu.upload_dynamic(&scene, &parts);
 
     let level = |gpu: &mut vpw_render::offscreen::Offscreen, v: f32| {
-        gpu.dynamic
-            .as_mut()
-            .unwrap()
-            .set_layer_level(&gpu.queue, 0, v);
+        gpu.dynamic.as_mut().unwrap().set_layer_level(0, v);
         let img = gpu.render(&uploaded, &camera);
         // The middle of the square, well inside it.
         let i = ((H / 2 * W) + W / 2) as usize * 4;
@@ -744,16 +726,10 @@ fn a_layer_adds_nothing_where_its_texture_is_transparent() {
     layer.mesh.image = "clear".into();
     gpu.upload_dynamic(&scene, &[layer]);
 
-    gpu.dynamic
-        .as_mut()
-        .unwrap()
-        .set_layer_level(&gpu.queue, 0, 0.0);
+    gpu.dynamic.as_mut().unwrap().set_layer_level(0, 0.0);
     let dark = gpu.render(&uploaded, &camera);
 
-    gpu.dynamic
-        .as_mut()
-        .unwrap()
-        .set_layer_level(&gpu.queue, 0, 1.0);
+    gpu.dynamic.as_mut().unwrap().set_layer_level(0, 1.0);
     let lit = gpu.render(&uploaded, &camera);
 
     let px = changed(&dark, &lit);
@@ -929,10 +905,9 @@ fn a_baked_lamp_casts_a_finite_shadow_even_with_an_empty_first_ball_slot() {
     camera.target = Vec3::Z;
     let mut render = |x: Option<f32>, opacity| {
         let parts = gpu.dynamic.as_mut().unwrap();
-        parts.set_part_appearance(&gpu.queue, 0, opacity, 1.0);
-        parts.set_part_tint(&gpu.queue, 0, [1.0, 0.5, 0.0]);
+        parts.set_part_appearance(0, opacity, 1.0);
+        parts.set_part_tint(0, [1.0, 0.5, 0.0]);
         parts.set_ball_transform(
-            &gpu.queue,
             2,
             x.map(|x| Mat4::from_translation(Vec3::Z * 31.0) * ball_at(x, 0.0, 30.0)),
         );
@@ -1063,11 +1038,10 @@ fn cached_reflections_match_a_full_redraw_as_the_ball_moves_and_disappears() {
         .into_iter()
         .enumerate()
         .map(|(i, x)| {
-            gpu.dynamic.as_mut().unwrap().set_ball_transform(
-                &gpu.queue,
-                0,
-                x.map(|x| ball_at(x, 0., 55.)),
-            );
+            gpu.dynamic
+                .as_mut()
+                .unwrap()
+                .set_ball_transform(0, x.map(|x| ball_at(x, 0., 55.)));
             if i == 1 {
                 camera.inclination = 60.0;
             }

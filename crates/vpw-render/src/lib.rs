@@ -26,6 +26,7 @@ mod reflection;
 mod shader_variants;
 mod texture_upload;
 mod timing;
+mod uniform_slots;
 pub use reflection::ReflectionStats;
 pub use timing::GpuTimes;
 pub mod scene;

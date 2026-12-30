@@ -11,7 +11,6 @@ use vpw_render::camera::View;
 /// sees.
 pub fn sync(table: &mut Game, renderer: &mut TableRenderer, dt_ms: f32) {
     renderer.set_table_lighting(table.lighting_settings());
-    let queue = renderer.queue().clone();
 
     // The lamps first, and on their own borrow. This is what a table's lights
     // actually are: the file has them nearly all off, because they are the
@@ -66,12 +65,12 @@ pub fn sync(table: &mut Game, renderer: &mut TableRenderer, dt_ms: f32) {
 
     for i in 0..table.parts().len() {
         if let Some(appearance) = table.part_appearance(i) {
-            dynamic.set_part_tint(&queue, i, appearance.tint);
-            dynamic.set_part_appearance(&queue, i, appearance.opacity, appearance.lighting);
+            dynamic.set_part_tint(i, appearance.tint);
+            dynamic.set_part_appearance(i, appearance.opacity, appearance.lighting);
         }
         // Through the table rather than off the part: a primitive is placed by
         // the script, and only the table knows what the script has written.
-        dynamic.set_part_transform(&queue, i, table.part_transform(i));
+        dynamic.set_part_transform(i, table.part_transform(i));
         dynamic.set_part_visible(
             i,
             table.part_visible(i) && (show_room || !table.parts()[i].mesh.scenery),
@@ -85,6 +84,6 @@ pub fn sync(table: &mut Game, renderer: &mut TableRenderer, dt_ms: f32) {
             .get(slot)
             .filter(|b| table.ball_visible(b.id))
             .map(|b| vpw_table::ball::transform(b.pos, b.radius, b.orientation, b.locked));
-        dynamic.set_ball_pose(&queue, slot, m, shadows);
+        dynamic.set_ball_pose(slot, m, shadows);
     }
 }

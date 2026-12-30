@@ -206,20 +206,9 @@ fn release_staging(device: &wgpu::Device, queue: &wgpu::Queue, bytes: usize) {
     /// Small pictures are left to pile up: waiting for each costs more time
     /// than their copies cost memory.
     const LARGE_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
-    if bytes >= LARGE_UPLOAD_BYTES {
-        finish_writes(device, queue);
+    if bytes < LARGE_UPLOAD_BYTES {
+        return;
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn release_staging(_: &wgpu::Device, _: &wgpu::Queue, _: usize) {}
-
-/// Carries out the writes made so far, and frees what they held.
-///
-/// However small, each one costs the driver of a Raspberry Pi half a megabyte
-/// until it is submitted: gigabytes over the thousand pieces of a table.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn finish_writes(device: &wgpu::Device, queue: &wgpu::Queue) {
     queue.submit(None);
     if let Err(error) = device.poll(wgpu::PollType::wait_indefinitely()) {
         log::warn!("could not wait for an upload: {error}");
@@ -227,7 +216,7 @@ pub(crate) fn finish_writes(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn finish_writes(_: &wgpu::Device, _: &wgpu::Queue) {}
+fn release_staging(_: &wgpu::Device, _: &wgpu::Queue, _: usize) {}
 
 #[cfg(test)]
 mod tests {

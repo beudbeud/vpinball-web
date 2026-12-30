@@ -538,6 +538,9 @@ impl Offscreen {
         if let Some(timer) = &mut self.pipeline.timer {
             timer.begin();
         }
+        if let Some(dynamic) = &mut self.dynamic {
+            dynamic.flush(&self.queue);
+        }
         // The frame's light lists, before any pass records.
         // The harness draws whatever it is told to; the room's lamps come
         // with the room, which the caller filters by batch.

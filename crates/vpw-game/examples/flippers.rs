@@ -146,9 +146,8 @@ fn main() {
         // loop does it — without this the photo always shows the rest pose,
         // whatever the physics has been up to.
         if let Some(dynamic) = gpu.dynamic.as_mut() {
-            let queue = gpu.queue.clone();
             for i in 0..game.parts().len() {
-                dynamic.set_part_transform(&queue, i, game.part_transform(i));
+                dynamic.set_part_transform(i, game.part_transform(i));
                 dynamic.set_part_visible(i, game.part_visible(i));
             }
         }

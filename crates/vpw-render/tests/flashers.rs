@@ -273,7 +273,7 @@ fn a_painted_flasher_can_sort_on_either_side_of_a_translucent_plastic() {
     gpu.dynamic
         .as_mut()
         .unwrap()
-        .set_part_appearance(&gpu.queue, 0, 0.65, 1.0);
+        .set_part_appearance(0, 0.65, 1.0);
     gpu.upload_flashers(&scene);
     let mut state = scene.flashers[0].state.clone();
     let mut draw = |height| {

@@ -23,12 +23,12 @@
 //! not allocate a buffer in the middle of a frame.
 
 use crate::pipeline::TablePipeline;
-use crate::scene::{GpuVertex, table_sampler, white_texture};
-use crate::texture_upload::{finish_writes, geometry_buffer};
+use crate::scene::{GpuMaterial, GpuVertex, table_sampler, white_texture};
+use crate::texture_upload::geometry_buffer;
+use crate::uniform_slots::UniformSlots;
 use vpw_math::{Mat4, Vec3};
 use vpw_table::animation::AnimatedPart;
 use vpw_table::geometry::{Material, Mesh, Scene};
-use wgpu::util::DeviceExt;
 
 /// How many balls can be on the table at once.
 ///
@@ -82,8 +82,6 @@ fn centre_z(mesh: &Mesh) -> f32 {
 /// power, so its material is rewritten whenever the lamp moves — and only
 /// then.
 struct LightLayer {
-    /// The uniform holding the material, to write the new brightness into.
-    uniform: wgpu::Buffer,
     /// Authored link for callers driving individual layers without a game.
     name: Option<String>,
     color: [f32; 3],
@@ -101,9 +99,6 @@ impl LightLayer {
     }
 }
 
-/// How many pieces are made before their uniforms are sent to the GPU.
-const PARTS_PER_SUBMISSION: usize = 64;
-
 /// One moving piece: a range of indices, a material and a matrix.
 struct Part {
     reflected: bool,
@@ -111,7 +106,6 @@ struct Part {
     first_index: u32,
     index_count: u32,
     material: wgpu::BindGroup,
-    material_uniform: wgpu::Buffer,
     material_transparent: bool,
     transparency_by_alpha: [bool; 2],
     image: String,
@@ -119,12 +113,11 @@ struct Part {
     appearance: [f32; 2],
     tint: [f32; 3],
     primitive_depth_mask: Option<bool>,
-    model_buffer: wgpu::Buffer,
     model: wgpu::BindGroup,
     transparent: bool,
     /// Hidden pieces are skipped. Only the reserved ball slots use it.
     visible: bool,
-    /// What was last written to `model_buffer`.
+    /// What was last written to its slot of `models`.
     ///
     /// Most of a table's moving parts stand still most of the time: measured on
     /// F-14, the median number that move between one frame and the next is
@@ -156,6 +149,9 @@ pub struct DynamicParts {
     white: wgpu::TextureView,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
+    /// A slot for each of `parts`.
+    materials: UniformSlots<GpuMaterial>,
+    models: UniformSlots<GpuModel>,
     parts: Vec<Part>,
     /// Where the ball slots start inside `parts`. The table's own pieces come
     /// first, so an index into `parts` is also an index into the
@@ -250,6 +246,12 @@ impl DynamicParts {
             (first_index, indices.len() as u32 - first_index)
         };
 
+        let slots = animated.len() + 2 * MAX_BALLS;
+        let mut material_data = Vec::with_capacity(slots);
+        let mut materials = UniformSlots::new(device, "vpw-dynamic-materials", slots);
+        let mut models = UniformSlots::new(device, "vpw-models", slots);
+        let mut next_slot = 0..slots;
+
         let mut make_part = |device: &wgpu::Device,
                              mesh: &Mesh,
                              first_index: u32,
@@ -261,13 +263,12 @@ impl DynamicParts {
                              disable_lighting: f32,
                              depth_bias: f32,
                              centre_z: f32|
-         -> (Part, wgpu::Buffer) {
+         -> (Part, GpuMaterial) {
             let with_alpha = images.prepare_alpha(device, queue, image);
-            let slot = crate::scene::material_slot_cached(
+            let slot = next_slot.next().expect("a slot for every piece");
+            let resolved = crate::scene::resolve_material(
                 device,
                 queue,
-                &pipeline.material_layout,
-                &sampler,
                 &white,
                 material,
                 image,
@@ -275,19 +276,15 @@ impl DynamicParts {
                 [disable_lighting, mesh.disable_lighting_below],
                 &mut images.textures,
             );
+            models.update(slot, |model| *model = GpuModel::new(transform));
             let transparent = material.is_some_and(|m| m.is_transparent(with_alpha));
 
-            let model_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("vpw-model"),
-                contents: bytemuck::bytes_of(&GpuModel::new(transform)),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
             let model = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("vpw-model-bg"),
                 layout: &pipeline.model_layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: model_buffer.as_entire_binding(),
+                    resource: models.binding(slot),
                 }],
             });
             (
@@ -303,8 +300,13 @@ impl DynamicParts {
                     first_index,
                     index_count,
                     written: transform,
-                    material: slot.bind_group,
-                    material_uniform: slot.uniform.clone(),
+                    material: crate::scene::material_binding(
+                        device,
+                        &pipeline.material_layout,
+                        materials.binding(slot),
+                        &resolved.view,
+                        &sampler,
+                    ),
                     material_transparent: transparent,
                     transparency_by_alpha: [false, true]
                         .map(|alpha| material.is_some_and(|m| m.is_transparent(alpha))),
@@ -314,19 +316,18 @@ impl DynamicParts {
                     tint: [1.0; 3],
                     primitive_depth_mask: None,
                     model,
-                    model_buffer,
                     transparent,
                     visible,
                     layer: None,
                     sort_key: depth_bias - centre_z,
                 },
-                slot.uniform,
+                resolved.data,
             )
         };
 
         for part in animated {
             let (first_index, index_count) = push_mesh(&part.mesh, &mut vertices, &mut indices);
-            let (mut part_made, uniform) = make_part(
+            let (mut part_made, mut data) = make_part(
                 device,
                 &part.mesh,
                 first_index,
@@ -347,18 +348,11 @@ impl DynamicParts {
                 part_made.transparent |= !depth_mask;
             }
             // A piece that is light rather than a thing: its material is not a
-            // surface at all, and its brightness follows a lamp. The slot's
-            // uniform is overwritten rather than the group rebuilt, because it
-            // will be overwritten again on the next frame the lamp moves.
+            // surface at all, and its brightness follows a lamp.
             if let Some(a) = &part.mesh.additive {
                 part_made.tint = a.color;
-                queue.write_buffer(
-                    &uniform,
-                    0,
-                    bytemuck::bytes_of(&crate::scene::additive_material(a.color, a.alpha)),
-                );
+                data = crate::scene::additive_material(a.color, a.alpha);
                 part_made.layer = Some(LightLayer {
-                    uniform: uniform.clone(),
                     name: a.light.clone(),
                     color: a.color,
                     alpha: a.alpha,
@@ -367,16 +361,9 @@ impl DynamicParts {
             }
             let surface = scene.effects.surface(&part.mesh);
             part_made.reflected = surface.reflected;
-            crate::scene::set_surface_effects(
-                queue,
-                &uniform,
-                surface.strength,
-                surface.shadow_light,
-            );
+            data.set_surface_effects(surface.strength, surface.shadow_light);
             parts.push(part_made);
-            if parts.len().is_multiple_of(PARTS_PER_SUBMISSION) {
-                finish_writes(device, queue);
-            }
+            material_data.push(data);
         }
 
         let first_ball = parts.len();
@@ -402,22 +389,21 @@ impl DynamicParts {
                 .unwrap_or_else(vpw_table::ball::scratches),
         );
         for _ in 0..MAX_BALLS {
-            parts.push(
-                make_part(
-                    device,
-                    ball,
-                    ball_first,
-                    ball_count,
-                    Some(ball_material),
-                    Some(&decal),
-                    Mat4::IDENTITY,
-                    false,
-                    0.0,
-                    0.0,
-                    0.0,
-                )
-                .0,
+            let (part, data) = make_part(
+                device,
+                ball,
+                ball_first,
+                ball_count,
+                Some(ball_material),
+                Some(&decal),
+                Mat4::IDENTITY,
+                false,
+                0.0,
+                0.0,
+                0.0,
             );
+            parts.push(part);
+            material_data.push(data);
         }
 
         // And a shadow slot behind every ball slot: a soft dark disc
@@ -429,22 +415,21 @@ impl DynamicParts {
         let shadow_material = vpw_table::ball::shadow_material();
         let shadow_image = vpw_table::ball::shadow_image();
         for _ in 0..MAX_BALLS {
-            parts.push(
-                make_part(
-                    device,
-                    &shadow_mesh,
-                    shadow_first,
-                    shadow_count,
-                    Some(&shadow_material),
-                    Some(&shadow_image),
-                    Mat4::IDENTITY,
-                    false,
-                    0.0,
-                    0.0,
-                    0.0,
-                )
-                .0,
+            let (part, data) = make_part(
+                device,
+                &shadow_mesh,
+                shadow_first,
+                shadow_count,
+                Some(&shadow_material),
+                Some(&shadow_image),
+                Mat4::IDENTITY,
+                false,
+                0.0,
+                0.0,
+                0.0,
             );
+            parts.push(part);
+            material_data.push(data);
         }
 
         // The order the transparent pass walks in, worked out once: by each
@@ -457,7 +442,15 @@ impl DynamicParts {
             order
         };
 
+        for (slot, resolved) in material_data.into_iter().enumerate() {
+            materials.update(slot, |data| *data = resolved);
+        }
+        materials.flush(queue);
+        models.flush(queue);
+
         Self {
+            materials,
+            models,
             script_images: Default::default(),
             material_layout: pipeline.material_layout.clone(),
             sampler,
@@ -583,7 +576,7 @@ impl DynamicParts {
         part.material = crate::scene::material_binding(
             device,
             &self.material_layout,
-            &part.material_uniform,
+            self.materials.binding(index),
             view,
             &self.sampler,
         );
@@ -597,17 +590,17 @@ impl DynamicParts {
             || part.appearance[1] != 0.0;
         let textured = f32::from(picture.is_some());
         let threshold = picture.map_or(-1.0, |p| p.alpha_test);
-        use crate::scene::GpuMaterial;
-        queue.write_buffer(
-            &part.material_uniform,
-            std::mem::offset_of!(GpuMaterial, flags) as u64,
-            bytemuck::bytes_of(&textured),
-        );
-        queue.write_buffer(
-            &part.material_uniform,
-            (std::mem::offset_of!(GpuMaterial, extra) + 2 * size_of::<f32>()) as u64,
-            bytemuck::bytes_of(&threshold),
-        );
+        self.materials.update(index, |data| {
+            data.flags[0] = textured;
+            data.extra[2] = threshold;
+        });
+    }
+
+    /// Sends the pieces' changes to the GPU, all at once. To be called after
+    /// the last of them and before the frame is drawn.
+    pub fn flush(&mut self, queue: &wgpu::Queue) {
+        self.materials.flush(queue);
+        self.models.flush(queue);
     }
 
     /// How many table pieces there are, not counting the ball slots.
@@ -616,11 +609,11 @@ impl DynamicParts {
     }
 
     /// Moves one of the table's pieces.
-    pub fn set_part_transform(&mut self, queue: &wgpu::Queue, index: usize, m: Mat4) {
-        self.write(queue, index, Some(m));
+    pub fn set_part_transform(&mut self, index: usize, m: Mat4) {
+        self.write(index, Some(m));
     }
 
-    pub fn set_part_tint(&mut self, queue: &wgpu::Queue, index: usize, tint: [f32; 3]) {
+    pub fn set_part_tint(&mut self, index: usize, tint: [f32; 3]) {
         let Some(part) = self.parts.get_mut(index) else {
             return;
         };
@@ -631,37 +624,24 @@ impl DynamicParts {
         part.image_revision = part.image_revision.wrapping_add(1);
         if let Some(layer) = &mut part.layer {
             layer.color = tint;
-            queue.write_buffer(
-                &layer.uniform,
-                0,
-                bytemuck::bytes_of(
-                    &crate::scene::additive_material(tint, layer.written).base_color,
-                ),
-            );
+            let level = layer.written;
+            self.materials
+                .update(index, |data| data.set_layer(tint, level));
         } else {
-            queue.write_buffer(
-                &part.material_uniform,
-                std::mem::offset_of!(crate::scene::GpuMaterial, tint) as u64,
-                bytemuck::bytes_of(&tint),
-            );
+            self.materials
+                .update(index, |data| data.tint[..3].copy_from_slice(&tint));
         }
     }
 
     /// The original multiplies the final shaded alpha by the primitive's
     /// percentage. This stays independent of the texture cutout threshold.
-    pub fn set_part_appearance(
-        &mut self,
-        queue: &wgpu::Queue,
-        index: usize,
-        opacity: f32,
-        lighting: f32,
-    ) {
+    pub fn set_part_appearance(&mut self, index: usize, opacity: f32, lighting: f32) {
         let Some(part) = self.parts.get_mut(index) else {
             return;
         };
         if let Some(layer) = &mut part.layer {
             layer.alpha = opacity;
-            self.set_layer_level(queue, index, 1.0);
+            self.set_layer_level(index, 1.0);
             return;
         }
         let appearance = [lighting, 1.0 - opacity.max(0.0)];
@@ -673,11 +653,8 @@ impl DynamicParts {
         part.transparent = part.primitive_depth_mask == Some(false)
             || part.material_transparent
             || appearance[1] != 0.0;
-        queue.write_buffer(
-            &part.material_uniform,
-            std::mem::offset_of!(crate::scene::GpuMaterial, blend) as u64,
-            bytemuck::bytes_of(&appearance),
-        );
+        self.materials
+            .update(index, |data| data.blend[..2].copy_from_slice(&appearance));
     }
 
     pub fn set_part_visible(&mut self, index: usize, visible: bool) {
@@ -690,30 +667,24 @@ impl DynamicParts {
     /// ball's translation dropped to the playfield, its radius read back off
     /// the matrix — the transform is `translation · scale · rotation`, so a
     /// basis vector's length is the radius.
-    pub fn set_ball_transform(&mut self, queue: &wgpu::Queue, index: usize, m: Option<Mat4>) {
-        self.set_ball_pose(queue, index, m, true);
+    pub fn set_ball_transform(&mut self, index: usize, m: Option<Mat4>) {
+        self.set_ball_pose(index, m, true);
     }
 
-    pub fn set_ball_pose(
-        &mut self,
-        queue: &wgpu::Queue,
-        index: usize,
-        m: Option<Mat4>,
-        cast_shadow: bool,
-    ) {
+    pub fn set_ball_pose(&mut self, index: usize, m: Option<Mat4>, cast_shadow: bool) {
         if index >= MAX_BALLS {
             return;
         }
-        self.write(queue, self.first_ball + index, m);
+        self.write(self.first_ball + index, m);
         let shadow = m.filter(|_| cast_shadow).map(|m| {
             let at = m.w_axis;
             let radius = m.x_axis.truncate().length().max(1.0);
             vpw_table::ball::shadow_transform(Vec3::new(at.x, at.y, 0.0), radius)
         });
-        self.write(queue, self.first_ball + MAX_BALLS + index, shadow);
+        self.write(self.first_ball + MAX_BALLS + index, shadow);
     }
 
-    fn write(&mut self, queue: &wgpu::Queue, index: usize, m: Option<Mat4>) {
+    fn write(&mut self, index: usize, m: Option<Mat4>) {
         let Some(part) = self.parts.get_mut(index) else {
             return;
         };
@@ -725,11 +696,7 @@ impl DynamicParts {
                 // to be sent are the ones already there.
                 if m != part.written {
                     part.written = m;
-                    queue.write_buffer(
-                        &part.model_buffer,
-                        0,
-                        bytemuck::bytes_of(&GpuModel::new(m)),
-                    );
+                    self.models.update(index, |model| *model = GpuModel::new(m));
                 }
             }
             None => part.visible = false,
@@ -766,7 +733,7 @@ impl DynamicParts {
     /// (`Primitive::Render`). Writes nothing when the lamp has not moved,
     /// which on a table with hundreds of lamps and a handful changing is
     /// nearly every layer, every frame.
-    pub fn set_layer_level(&mut self, queue: &wgpu::Queue, index: usize, level: f32) {
+    pub fn set_layer_level(&mut self, index: usize, level: f32) {
         let Some(part) = self.parts.get_mut(index) else {
             return;
         };
@@ -776,11 +743,9 @@ impl DynamicParts {
             return;
         }
         layer.written = alpha;
-        queue.write_buffer(
-            &layer.uniform,
-            0,
-            bytemuck::bytes_of(&crate::scene::additive_material(layer.color, alpha).base_color),
-        );
+        let color = layer.color;
+        self.materials
+            .update(index, |data| data.set_layer(color, alpha));
     }
 
     /// Whether anything is light rather than a thing.

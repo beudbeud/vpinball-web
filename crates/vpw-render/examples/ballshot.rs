@@ -72,10 +72,7 @@ fn main() {
         * Mat4::from_scale(Vec3::splat(radius))
         * Mat4::from_quat(Quat::from_rotation_x(spin.to_radians()));
     if !no_ball {
-        gpu.dynamic
-            .as_mut()
-            .unwrap()
-            .set_ball_transform(&gpu.queue, 0, Some(m));
+        gpu.dynamic.as_mut().unwrap().set_ball_transform(0, Some(m));
     }
 
     let b = scene.playfield;

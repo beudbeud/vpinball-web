@@ -301,7 +301,7 @@ fn a_ball_is_seen_through_the_holes_of_a_sheet() {
     gpu.dynamic
         .as_mut()
         .expect("uploaded above")
-        .set_ball_transform(&gpu.queue, 0, Some(ball));
+        .set_ball_transform(0, Some(ball));
     let played = gpu.render(&uploaded, &camera);
     gpu.flat_off();
     gpu.dynamic = None;
@@ -350,7 +350,7 @@ fn check_the_empty_part(tone_mapper: vpw_table::geometry::ToneMapper) {
         }
         [None, Some(ball)].map(|pose| {
             let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
-            dynamic.set_ball_transform(&gpu.queue, 0, pose);
+            dynamic.set_ball_transform(0, pose);
             gpu.render(&uploaded, &camera)
         })
     };
@@ -401,11 +401,11 @@ fn what_keeps_still_looks_the_same_from_a_picture() {
     gpu.upload_dynamic(&scene, &[toy(left), toy(right)]);
     gpu.set_bloom(0.0);
     let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
-    dynamic.set_part_tint(&gpu.queue, 0, [1.0, 0.0, 0.0]);
+    dynamic.set_part_tint(0, [1.0, 0.0, 0.0]);
 
     let place = |gpu: &mut Offscreen, piece: usize, at: Vec3| {
         let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
-        dynamic.set_part_transform(&gpu.queue, piece, toy_place(at));
+        dynamic.set_part_transform(piece, toy_place(at));
     };
     let settle = |gpu: &mut Offscreen| {
         for _ in 0..60 {
@@ -455,7 +455,7 @@ fn what_keeps_still_looks_the_same_from_a_picture() {
     let ball =
         Mat4::from_translation(Vec3::new(150.0, 0.0, 260.0)) * Mat4::from_scale(Vec3::splat(25.0));
     let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
-    dynamic.set_ball_transform(&gpu.queue, 0, Some(ball));
+    dynamic.set_ball_transform(0, Some(ball));
     gpu.render(&uploaded, &camera);
     assert_eq!(gpu.flat_savings().0, 1, "the ball is next to one of them");
 }
@@ -514,7 +514,7 @@ fn a_moving_piece_has_smooth_edges() {
         gpu.upload_dynamic(&scene, &[toy(Vec3::new(-250.0, 0.0, 100.0))]);
         gpu.set_bloom(0.0);
         let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
-        dynamic.set_part_tint(&gpu.queue, 0, [6.0, 6.0, 6.0]);
+        dynamic.set_part_tint(0, [6.0, 6.0, 6.0]);
         if flat {
             gpu.flat_on(&uploaded, &camera);
         }

@@ -24,6 +24,7 @@
 //! from projecting its own falloff sphere, and the photographs go straight
 //! into an atlas.
 
+mod baked_light;
 mod resting;
 mod steady_light;
 mod studio;
@@ -40,10 +41,19 @@ use wgpu::util::DeviceExt;
 
 pub(crate) use resting::Looks;
 
+/// Where a layer's light comes from.
+#[derive(Clone, Copy)]
+enum Source {
+    /// One of the table's lights.
+    Lamp(usize),
+    /// Light the table brought baked, one of [`Baked::groups`].
+    Baked(usize),
+}
+
 /// A photographed lamp: where its light lands on screen, and where in the
 /// atlas the photograph went.
 struct Layer {
-    light: usize,
+    light: Source,
     /// Clip-space rect: x0, y0 (bottom-left) to x1, y1 (top-right).
     rect: [f32; 4],
     /// The atlas slot as uv: top-left, then bottom-right.
@@ -52,11 +62,11 @@ struct Layer {
 }
 
 impl Layer {
-    fn shown_at(&self, level: f32) -> GpuLayer {
+    fn shown_at(&self, [red, green, blue]: [f32; 3]) -> GpuLayer {
         GpuLayer {
             rect: self.rect,
             uv: self.uv,
-            meta: [self.page as f32, level],
+            meta: [self.page as f32, red, green, blue],
         }
     }
 }
@@ -67,12 +77,21 @@ impl Layer {
 struct GpuLayer {
     rect: [f32; 4],
     uv: [f32; 4],
-    meta: [f32; 2],
+    meta: [f32; 4],
 }
 
 impl GpuLayer {
     const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-        wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x2];
+        wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
+
+    fn level(&self) -> Vec3 {
+        let [_, red, green, blue] = self.meta;
+        Vec3::new(red, green, blue)
+    }
+
+    fn set_level(&mut self, level: Vec3) {
+        self.meta[1..].copy_from_slice(&level.to_array());
+    }
 
     fn layout() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
@@ -96,6 +115,9 @@ struct Baked {
     blit_bind: wgpu::BindGroup,
     diff_bind: wgpu::BindGroup,
     layers: Vec<Layer>,
+    groups: Vec<baked_light::LightGroup>,
+    /// The pieces whose light is in the picture this frame.
+    pictured_light: Vec<bool>,
     /// Every layer at full, for the photographs to find their slots.
     slots: wgpu::Buffer,
     instances: wgpu::Buffer,
@@ -126,6 +148,7 @@ pub struct Flat {
     resting: resting::Resting,
     blit_pipeline: wgpu::RenderPipeline,
     diff_pipeline: wgpu::RenderPipeline,
+    light_pipeline: wgpu::RenderPipeline,
     /// The static scene's geometry alone, for the depth the photograph keeps.
     depth_only: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
@@ -365,12 +388,12 @@ impl Flat {
             })
         };
         let blit_pipeline = bake("vpw-flat-blit", ["vs_full", "fs_blit"], &[], format);
-        let diff_pipeline = bake(
-            "vpw-flat-diff",
-            ["vs_slot", "fs_diff"],
-            &[Some(GpuLayer::layout())],
-            signed_format(format),
-        );
+        let into_slot = |name: &str, fragment| {
+            let buffers = [Some(GpuLayer::layout())];
+            bake(name, ["vs_slot", fragment], &buffers, signed_format(format))
+        };
+        let diff_pipeline = into_slot("vpw-flat-diff", "fs_diff");
+        let light_pipeline = into_slot("vpw-flat-light", "fs_light");
 
         // The static scene's vertex stage plus a one-line fragment that
         // writes the fragment's own depth into a colour channel. Written to a
@@ -459,6 +482,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             resting: resting::Resting::new(device, format, samples),
             blit_pipeline,
             diff_pipeline,
+            light_pipeline,
             depth_only,
             sampler,
             samples,
@@ -477,6 +501,12 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         self.baked = None;
         self.studio = None;
         self.resting.forget();
+    }
+
+    /// How many layers of baked light the last frame showed from pictures.
+    pub(crate) fn pictured_light(&self) -> usize {
+        let pictured = self.baked.iter().flat_map(|b| &b.pictured_light);
+        pictured.filter(|&&pictured| pictured).count()
     }
 
     /// How many still pieces are pictures, and whether steady lamps are summed.
@@ -613,6 +643,10 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
     /// panicked, taking the whole player down with it.
     const SMALLEST: u32 = 32;
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "it lays out everything that is photographed"
+    )]
     fn plan(
         &mut self,
         device: &wgpu::Device,
@@ -621,6 +655,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         vp: Mat4,
         format: wgpu::TextureFormat,
         geometry: impl Iterator<Item = (Vec3, Vec3)>,
+        dynamic: Option<&DynamicParts>,
     ) {
         let (w, h) = post.scene_size();
         let halos = (0..lights.len()).filter_map(|i| Some(lights.footprint(i)?.bounds));
@@ -630,7 +665,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
 
         // Slot sizes in pixels, from the projected rects.
         struct Planned {
-            light: usize,
+            light: Source,
             rect: [f32; 4],
             size: (u32, u32),
         }
@@ -657,10 +692,28 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
                 continue;
             };
             planned.push(Planned {
-                light: i,
+                light: Source::Lamp(i),
                 rect,
                 size,
             });
+        }
+        let groups = dynamic.map(baked_light::LightGroup::of).unwrap_or_default();
+        for (index, group) in groups.iter().enumerate() {
+            let boxes = group.boxes(dynamic.expect("where the groups are from"));
+            let [x, y, width, height] = Self::occupied_pixels(vp, boxes, (w, h));
+            let rect = [
+                x as f32 / wf * 2.0 - 1.0,
+                1.0 - (y + height) as f32 / hf * 2.0,
+                (x + width) as f32 / wf * 2.0 - 1.0,
+                1.0 - y as f32 / hf * 2.0,
+            ];
+            if let Some((rect, size)) = whole_pixels(rect, [0, 0, w, h], (w, h)) {
+                planned.push(Planned {
+                    light: Source::Baked(index),
+                    rect,
+                    size,
+                });
+            }
         }
 
         // A lamp's photograph has the artwork it lights in it, so every step
@@ -668,6 +721,12 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         // the widest lights first.
         let pixels = |size: (u32, u32)| u64::from(size.0) * u64::from(size.1);
         let most_pixels = Self::LARGEST_ATLAS * pixels((w, h));
+        log::debug!(
+            "flat light: {} photographs, {} of baked light, {:.1} pictures in all",
+            planned.len(),
+            groups.len(),
+            planned.iter().map(|p| pixels(p.size)).sum::<u64>() as f32 / pixels((w, h)) as f32
+        );
         for share in [4, 16, 64] {
             if planned.iter().map(|p| pixels(p.size)).sum::<u64>() <= most_pixels {
                 break;
@@ -826,7 +885,10 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         );
         let live_bind = live_bind(&base);
 
-        let slots: Vec<GpuLayer> = layers.iter().map(|layer| layer.shown_at(1.0)).collect();
+        let slots: Vec<GpuLayer> = layers
+            .iter()
+            .map(|layer| layer.shown_at([1.0; 3]))
+            .collect();
         let slots = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("vpw-flat-slots"),
             contents: bytemuck::cast_slice(&slots),
@@ -848,6 +910,8 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             blit_bind,
             diff_bind,
             layers,
+            groups,
+            pictured_light: Vec::new(),
             slots,
             instances,
             steady,
@@ -980,6 +1044,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         post: &Post,
         scene: &GpuScene,
         lights: &mut Lights,
+        mut dynamic: Option<&mut DynamicParts>,
         camera_vp: Mat4,
         eye: Vec3,
         lighting: &vpw_table::geometry::Lighting,
@@ -1022,7 +1087,15 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
                 .iter()
                 .filter(|batch| batch.visible_in(head, room))
                 .flat_map(|batch| batch.boxes().iter().copied());
-            self.plan(device, post, lights, camera_vp, format, geometry);
+            self.plan(
+                device,
+                post,
+                lights,
+                camera_vp,
+                format,
+                geometry,
+                dynamic.as_deref(),
+            );
             let baked = self.baked.as_ref().expect("plan just built it");
 
             // The dark photograph, and the depth the live pass will restore.
@@ -1156,28 +1229,58 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             let area = photographed_area(layer.rect, (w, h));
             let covered = (area[2] * area[3]) as f32 / (w * h) as f32;
             spent += covered.max(Self::SMALLEST_SHARE);
-            let mut levels = zeros.clone();
-            levels[layer.light] = lights.full_level(layer.light);
-            let gi = lights.gi_solo(layer.light);
-            lights.prepare(device, queue, Some(&levels), room);
+            let mut lit = None;
+            let gi = match layer.light {
+                Source::Lamp(lamp) => {
+                    let mut levels = zeros.clone();
+                    levels[lamp] = lights.full_level(lamp);
+                    lights.prepare(device, queue, Some(&levels), room);
+                    lights.gi_solo(lamp)
+                }
+                Source::Baked(group) => {
+                    lit = dynamic.as_deref_mut().map(|d| (&baked.groups[group], d));
+                    dark_gi.clone()
+                }
+            };
+            if let Some((group, dynamic)) = &mut lit {
+                dynamic.show_layers_whole(queue, group.pieces(), true);
+            }
 
             for &camera in &cameras {
                 pipeline.set_frame(queue, camera, eye, lighting, (w, h), &gi, scene.field, None);
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("vpw-flat-bake-lamps"),
                 });
-                self.photograph(
-                    &mut encoder,
-                    post,
-                    pipeline,
-                    scene,
-                    lights,
-                    lamp_pipelines,
-                    head,
-                    room,
-                    reflection,
-                    area,
-                );
+                let into_slot = if let Some((group, dynamic)) = &lit {
+                    let still = |b: &crate::scene::Batch| {
+                        !b.transparent && !is_live(b) && b.visible_in(head, room)
+                    };
+                    photograph_light(
+                        &mut encoder,
+                        post,
+                        pipeline,
+                        scene,
+                        still,
+                        dynamic,
+                        group,
+                        area,
+                    );
+                    &self.light_pipeline
+                } else {
+                    self.photograph(
+                        &mut encoder,
+                        post,
+                        pipeline,
+                        scene,
+                        lights,
+                        lamp_pipelines,
+                        head,
+                        room,
+                        reflection,
+                        area,
+                    );
+                    &self.diff_pipeline
+                };
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("vpw-flat-diff"),
@@ -1194,13 +1297,16 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
                         })],
                         ..Default::default()
                     });
-                    pass.set_pipeline(&self.diff_pipeline);
+                    pass.set_pipeline(into_slot);
                     pass.set_blend_constant(share);
                     pass.set_bind_group(0, &baked.diff_bind, &[]);
                     pass.set_vertex_buffer(0, baked.slots.slice(..));
                     pass.draw(0..6, l as u32..end as u32);
                 }
                 queue.submit(Some(encoder.finish()));
+            }
+            if let Some((group, dynamic)) = &mut lit {
+                dynamic.show_layers_whole(queue, group.pieces(), false);
             }
         }
 
@@ -1296,21 +1402,38 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
     ) {
         let Some(baked) = &mut self.baked else { return };
 
+        let mut pictured_light = std::mem::take(&mut baked.pictured_light);
+        pictured_light.clear();
+        pictured_light.resize(dynamic.map_or(0, DynamicParts::pieces), false);
         // The lamps' levels this frame, as fractions of their bakes. Only the
         // ones that are not in the picture yet are drawn.
         let mut instances: Vec<GpuLayer> = baked
             .layers
             .iter()
             .map(|layer| {
-                let full = lights.full_level(layer.light);
-                let scale = if full > 0.0 {
-                    lights.level(layer.light) / full
-                } else {
-                    0.0
-                };
-                layer.shown_at(scale)
+                layer.shown_at(match layer.light {
+                    Source::Lamp(lamp) => {
+                        let full = lights.full_level(lamp);
+                        [if full > 0.0 {
+                            lights.level(lamp) / full
+                        } else {
+                            0.0
+                        }; 3]
+                    }
+                    Source::Baked(group) => {
+                        let group = &baked.groups[group];
+                        let level = dynamic.and_then(|dynamic| group.level(dynamic));
+                        if level.is_some() {
+                            for piece in group.pieces() {
+                                pictured_light[piece] = true;
+                            }
+                        }
+                        level.unwrap_or_default()
+                    }
+                })
             })
             .collect();
+        baked.pictured_light = pictured_light;
         baked.steady.update(
             queue,
             encoder,
@@ -1403,6 +1526,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             None,
             flashers,
             |batch| head && is_live(batch),
+            |piece| !baked.pictured_light[piece],
         );
         // The score on the backdrop. Over the photograph whichever kind of
         // window it is: the photograph already has the table in it, and a
@@ -1413,6 +1537,57 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             o.draw(&mut pass);
         }
     }
+}
+
+/// Baked light on its own: the table only hides what is behind it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a photograph needs the whole studio"
+)]
+fn photograph_light(
+    encoder: &mut wgpu::CommandEncoder,
+    post: &Post,
+    pipeline: &TablePipeline,
+    scene: &GpuScene,
+    still: impl Fn(&crate::scene::Batch) -> bool,
+    dynamic: &DynamicParts,
+    group: &baked_light::LightGroup,
+    [x, y, width, height]: [u32; 4],
+) {
+    let (color, resolve) = post.scene_color();
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("vpw-flat-baked-light"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: color,
+            depth_slice: None,
+            resolve_target: resolve,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: if resolve.is_some() {
+                    wgpu::StoreOp::Discard
+                } else {
+                    wgpu::StoreOp::Store
+                },
+            },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &post.depth,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(1.0),
+                store: crate::pass::depth_store(&post.depth),
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    });
+    pass.set_scissor_rect(x, y, width, height);
+    pass.set_bind_group(0, &pipeline.frame_bind_group, &[]);
+    pass.set_pipeline(&pipeline.opaque_depth);
+    scene.draw_filtered(&mut pass, |b| still(b) && !b.culled);
+    pass.set_pipeline(&pipeline.opaque_culled_depth);
+    scene.draw_filtered(&mut pass, |b| still(b) && b.culled);
+    pass.set_pipeline(&pipeline.dynamic_additive);
+    dynamic.draw_layers(&mut pass, group.pieces());
 }
 
 /// The box around a box that has been moved.

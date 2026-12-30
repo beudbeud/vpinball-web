@@ -245,6 +245,7 @@ impl Offscreen {
             &self.post,
             scene,
             &mut self.lights,
+            self.dynamic.as_mut(),
             camera.view_projection(aspect),
             camera.eye(),
             &scene.lighting,
@@ -267,6 +268,11 @@ impl Offscreen {
                 raster,
             );
         }
+    }
+
+    /// How many layers of baked light the last flat frame showed from pictures.
+    pub fn flat_pictured_light(&self) -> usize {
+        self.flat.as_ref().map_or(0, |f| f.pictured_light())
     }
 
     /// How many still pieces the flat engine shows as pictures, and whether

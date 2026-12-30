@@ -123,6 +123,8 @@ table's file goes over it.
 
 Moving parts that keep still are photographed as well, and lamps that burn
 steadily are added to the photograph of the table, until something changes.
+The layers of light a baked table brings are photographed too, one picture per
+lamp, except on parts a script can move.
 
 Measured on a Raspberry Pi 5 with 4 GB at 1920x1080 on Daft Punk: 60 frames a
 second, also on an upright screen (`--view cabinet --rotate 270`) with a ball in

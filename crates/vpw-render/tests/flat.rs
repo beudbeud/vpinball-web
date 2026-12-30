@@ -460,6 +460,92 @@ fn what_keeps_still_looks_the_same_from_a_picture() {
     assert_eq!(gpu.flat_savings().0, 1, "the ball is next to one of them");
 }
 
+/// A square of light lying on the floor, as a baked table carries them.
+fn light_layer(lamp: &str, at: Vec3) -> vpw_table::animation::AnimatedPart {
+    let mut layer = toy(at);
+    let corner = |x: f32, y: f32| Vertex {
+        pos: [x, y, 0.0],
+        normal: [0.0, 0.0, 1.0],
+        uv: [0.5, 0.5],
+    };
+    layer.mesh.vertices = vec![
+        corner(-1.0, -1.0),
+        corner(1.0, -1.0),
+        corner(1.0, 1.0),
+        corner(-1.0, 1.0),
+    ];
+    layer.mesh.indices = vec![0, 1, 2, 0, 2, 3];
+    layer.mesh.additive = Some(vpw_table::geometry::Additive {
+        color: [0.3, 0.2, 0.1],
+        alpha: 1.0,
+        light: Some(lamp.into()),
+    });
+    layer
+}
+
+/// The light a table brought baked comes from one picture a lamp, and nobody
+/// can tell it from the layers themselves.
+#[test]
+fn baked_light_looks_the_same_from_a_picture() {
+    let Some(mut gpu) = gpu() else { return };
+    let scene = floor_with_lamp();
+    let camera = top_down();
+    let uploaded = gpu.upload(&scene);
+    gpu.upload_lights(&scene);
+    let layers = [
+        light_layer("a", Vec3::new(-250.0, 0.0, 2.0)),
+        light_layer("a", Vec3::new(-150.0, 150.0, 2.0)),
+        light_layer("b", Vec3::new(200.0, 0.0, 2.0)),
+        light_layer("a", Vec3::new(0.0, -250.0, 2.0)),
+        toy(Vec3::new(250.0, 250.0, 100.0)),
+    ];
+    gpu.upload_dynamic(&scene, &layers);
+    gpu.set_bloom(0.0);
+    let parts = |gpu: &mut Offscreen, change: &dyn Fn(&mut vpw_render::dynamic::DynamicParts)| {
+        change(gpu.dynamic.as_mut().expect("uploaded above"));
+    };
+    // One of a lamp's layers has a color of its own.
+    parts(&mut gpu, &|d| d.set_part_tint(3, [0.1, 0.4, 0.9]));
+
+    // The levels, where the last layer is, and how many are pictures then.
+    let origin = Vec3::new(0.0, -250.0, 2.0);
+    let moments = [
+        ([1.0, 1.0], origin, 4),
+        ([0.5, 1.0], origin, 4),
+        ([0.0, 0.7], origin, 4),
+        ([1.0, 0.3], Vec3::new(50.0, -200.0, 2.0), 3),
+    ];
+    let mut frames = |flat: bool| {
+        parts(&mut gpu, &|d| d.set_part_transform(3, toy_place(origin)));
+        if flat {
+            gpu.flat_on(&uploaded, &camera);
+        }
+        moments.map(|([a, b], at, pictured)| {
+            parts(&mut gpu, &|d| {
+                [a, a, b, a]
+                    .into_iter()
+                    .enumerate()
+                    .for_each(|(layer, level)| d.set_layer_level(layer, level));
+                d.set_part_transform(3, toy_place(at));
+            });
+            let picture = gpu.render(&uploaded, &camera);
+            if flat {
+                assert_eq!(gpu.flat_pictured_light(), pictured);
+            }
+            picture
+        })
+    };
+    let real = frames(false);
+    let flat = frames(true);
+    gpu.flat_off();
+    gpu.dynamic = None;
+    assert!(mean_diff(&real[0], &real[2]) > 0.5, "the light is in shot");
+    for (moment, (real, flat)) in real.iter().zip(&flat).enumerate() {
+        let diff = mean_diff(real, flat);
+        assert!(diff < 0.5, "moment {moment}: mean difference {diff:.3}");
+    }
+}
+
 /// Every lamp has its own place in the atlas.
 #[test]
 fn two_lamps_switch_on_their_own() {

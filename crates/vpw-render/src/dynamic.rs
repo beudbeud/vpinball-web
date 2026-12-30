@@ -89,6 +89,9 @@ struct LightLayer {
     alpha: f32,
     /// What was last written, so a still frame writes nothing.
     written: f32,
+    /// Whether what it lies on is part of the table rather than a piece that
+    /// can move.
+    on_still_ground: bool,
 }
 
 impl LightLayer {
@@ -357,6 +360,7 @@ impl DynamicParts {
                     color: a.color,
                     alpha: a.alpha,
                     written: a.alpha,
+                    on_still_ground: scene.effects.surface(&part.mesh).shadow_light[3] <= 0.0,
                 });
             }
             let surface = scene.effects.surface(&part.mesh);
@@ -365,6 +369,8 @@ impl DynamicParts {
             parts.push(part_made);
             material_data.push(data);
         }
+
+        find_still_ground(animated, &mut parts);
 
         let first_ball = parts.len();
         let (ball_first, ball_count) = push_mesh(ball, &mut vertices, &mut indices);
@@ -509,6 +515,60 @@ impl DynamicParts {
         (solid && part.index_count != 0).then_some((part.written, part.image_revision))
     }
 
+    /// The layers of light that are drawn on what never moves, with the lamp
+    /// each belongs to.
+    pub(crate) fn layers_on_still_ground(&self) -> impl Iterator<Item = (usize, Option<&str>)> {
+        self.parts.iter().enumerate().filter_map(|(index, part)| {
+            let layer = part.layer.as_ref()?;
+            (layer.on_still_ground && part.visible && part.index_count != 0)
+                .then_some((index, layer.name.as_deref()))
+        })
+    }
+
+    /// What a picture of a layer depends on, besides its level.
+    pub(crate) fn layer_looks(&self, index: usize) -> (Mat4, &str) {
+        let part = &self.parts[index];
+        (part.written, &part.image)
+    }
+
+    pub(crate) fn layer_color(&self, index: usize) -> [f32; 3] {
+        let layer = self.parts[index].layer.as_ref();
+        layer.map_or([0.0; 3], |layer| layer.color)
+    }
+
+    /// What a layer adds against [`Self::show_layers_whole`]. `None` while it
+    /// is hidden.
+    pub(crate) fn layer_level(&self, index: usize) -> Option<[f32; 3]> {
+        let part = &self.parts[index];
+        let layer = part.layer.as_ref().filter(|_| part.visible)?;
+        // Once in the color and once in the blend, see `dynamic_additive`.
+        let strength = layer.written * layer.written;
+        Some(layer.color.map(|channel| channel * strength))
+    }
+
+    /// Shows layers in white at full, for their photograph, or as they were.
+    pub(crate) fn show_layers_whole(
+        &mut self,
+        queue: &wgpu::Queue,
+        layers: impl Iterator<Item = usize>,
+        whole: bool,
+    ) {
+        for index in layers {
+            let Some(layer) = &self.parts[index].layer else {
+                continue;
+            };
+            let (color, alpha) = if whole {
+                ([1.0; 3], 1.0)
+            } else {
+                (layer.color, layer.written)
+            };
+            self.materials
+                .update(index, |data| data.set_layer(color, alpha));
+        }
+        // Where they are as well: one may have moved since the last frame.
+        self.flush(queue);
+    }
+
     /// The box in the world around one piece.
     pub(crate) fn drawn_box(&self, index: usize) -> (Vec3, Vec3) {
         let part = &self.parts[index];
@@ -606,6 +666,11 @@ impl DynamicParts {
     /// How many table pieces there are, not counting the ball slots.
     pub fn table_parts(&self) -> usize {
         self.first_ball
+    }
+
+    /// How many there are, the balls and their shadows included.
+    pub(crate) fn pieces(&self) -> usize {
+        self.parts.len()
     }
 
     /// Moves one of the table's pieces.
@@ -864,6 +929,37 @@ impl DynamicParts {
             pass.set_bind_group(1, &p.material, &[]);
             pass.set_bind_group(2, &p.model, &[]);
             pass.draw_indexed(p.first_index..p.first_index + p.index_count, 0, 0..1);
+        }
+    }
+}
+
+/// Marks the layers of light that lie on the table itself.
+///
+/// A baked layer is a copy of the surface it lights, so one that shares its
+/// corners with a piece that can move belongs to that piece.
+fn find_still_ground(animated: &[AnimatedPart], parts: &mut [Part]) {
+    const LOOKED_AT: usize = 64;
+    let corner = |mesh: &Mesh, vertex: &vpw_table::geometry::Vertex| {
+        let at = mesh
+            .transform
+            .transform_point3(Vec3::from_array(vertex.pos));
+        (at * 8.0).round().as_ivec3()
+    };
+    let moving: std::collections::HashSet<_> = animated
+        .iter()
+        .zip(parts.iter())
+        .filter(|(_, part)| part.layer.is_none())
+        .flat_map(|(piece, _)| piece.mesh.vertices.iter().map(|v| corner(&piece.mesh, v)))
+        .collect();
+    for (piece, part) in animated.iter().zip(parts) {
+        if let Some(layer) = &mut part.layer {
+            let vertices = &piece.mesh.vertices;
+            let step = (vertices.len() / LOOKED_AT).max(1);
+            // One a ball throws its shadow through changes with the ball.
+            layer.on_still_ground &= !vertices
+                .iter()
+                .step_by(step)
+                .any(|v| moving.contains(&corner(&piece.mesh, v)));
         }
     }
 }

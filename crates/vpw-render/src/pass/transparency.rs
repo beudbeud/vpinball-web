@@ -38,6 +38,7 @@ struct Layer {
     depth: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_layers(
     pass: &mut wgpu::RenderPass<'_>,
     pipeline: &TablePipeline,
@@ -46,6 +47,7 @@ pub(crate) fn draw_layers(
     lights: Option<&Lights>,
     flashers: Option<&Flashers>,
     filter: impl Fn(&Batch) -> bool,
+    part_visible: impl Fn(usize) -> bool,
 ) {
     let mut layers = Vec::new();
     for (index, batch) in scene.batches.iter().enumerate() {
@@ -59,6 +61,9 @@ pub(crate) fn draw_layers(
     }
     if let Some(parts) = dynamic {
         for (index, depth, additive, depth_mask) in parts.layer_depths() {
+            if !part_visible(index) {
+                continue;
+            }
             let source = if additive {
                 Source::Additive
             } else if depth_mask {

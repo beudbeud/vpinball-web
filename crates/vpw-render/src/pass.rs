@@ -353,7 +353,14 @@ pub fn draw_full(
     }
 
     draw_layers(
-        &mut pass, pipeline, scene, dynamic, lights, flashers, filter,
+        &mut pass,
+        pipeline,
+        scene,
+        dynamic,
+        lights,
+        flashers,
+        filter,
+        |_| true,
     );
 
     // A display the table placed itself goes over everything, which is where

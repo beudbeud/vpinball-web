@@ -1506,6 +1506,7 @@ impl TableRenderer {
                 &self.post,
                 scene,
                 &mut self.lights,
+                self.dynamic.as_mut(),
                 self.camera.view_projection(aspect),
                 self.camera.eye(),
                 &lighting,

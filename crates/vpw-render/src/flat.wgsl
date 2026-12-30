@@ -59,15 +59,15 @@ struct LayerIn {
     @location(0) rect : vec4<f32>,
     // The matching atlas rect, normalised, y down.
     @location(1) uv_rect : vec4<f32>,
-    // x = atlas layer, y = the lamp's level as a fraction of its bake.
-    @location(2) info : vec2<f32>,
+    // x = atlas layer, yzw = the lamp's level as a fraction of its bake.
+    @location(2) info : vec4<f32>,
 };
 
 struct LayerOut {
     @builtin(position) clip  : vec4<f32>,
     @location(0)       uv    : vec2<f32>,
     @location(1)       layer : f32,
-    @location(2)       scale : f32,
+    @location(2)       scale : vec3<f32>,
 };
 
 @vertex
@@ -83,7 +83,7 @@ fn vs_layer(in : LayerIn) -> LayerOut {
     // the rect.
     out.uv = mix(in.uv_rect.xy, in.uv_rect.zw, vec2<f32>(k.x, 1.0 - k.y));
     out.layer = in.info.x;
-    out.scale = in.info.y;
+    out.scale = in.info.yzw;
     return out;
 }
 
@@ -123,6 +123,12 @@ fn vs_slot(in : LayerIn) -> VsOut {
     out.clip = vec4<f32>(slot * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
     out.uv = screen * vec2<f32>(0.5, -0.5) + 0.5;
     return out;
+}
+
+// A photograph with nothing in it but light, straight into its slot.
+@fragment
+fn fs_light(in : VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSampleLevel(lit_tex, bake_samp, in.uv, 0.0).rgb, 1.0);
 }
 
 // The lamp itself: everything this photograph shows that the dark one does

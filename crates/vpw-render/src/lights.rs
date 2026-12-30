@@ -144,7 +144,7 @@ pub const GI_BOUNCE: f32 = 0.006;
 /// lights — two `vec4` rows per bulb, `[x, y, z, 1/range]` then
 /// `[r·K, g·K, b·K, falloff_power]`, the colour already at the lamp's current
 /// level and the calibration — and their first bounce as a flat colour.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Gi {
     pub rows: Vec<[[f32; 4]; 2]>,
     pub bounce: [f32; 3],

@@ -5,6 +5,7 @@
 //! how far each lamp is from the level it was summed at.
 
 use super::GpuLayer;
+use vpw_math::Vec3;
 
 /// The least difference in level that shows.
 const VISIBLE: f32 = 0.001;
@@ -16,10 +17,10 @@ const WORTHWHILE: f32 = 0.25;
 
 #[derive(Clone, Copy, Default)]
 struct Lamp {
-    level: f32,
+    level: Vec3,
     steady_frames: u32,
     /// The level in the sum.
-    summed: f32,
+    summed: Vec3,
 }
 
 pub(super) struct SteadyLight {
@@ -69,7 +70,7 @@ impl SteadyLight {
         layers: &mut Vec<GpuLayer>,
     ) {
         for (lamp, layer) in self.lamps.iter_mut().zip(layers.iter()) {
-            lamp.follow(layer.meta[1]);
+            lamp.follow(layer.level());
         }
         self.frames_since_sum = self.frames_since_sum.saturating_add(1);
         let saved: f32 = self
@@ -85,7 +86,7 @@ impl SteadyLight {
             for lamp in &mut self.lamps {
                 lamp.summed = lamp.level;
             }
-            layers.retain(|layer| layer.meta[1].abs() > VISIBLE);
+            layers.retain(|layer| shows(layer.level()));
             queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(layers));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("vpw-steady-light"),
@@ -112,15 +113,15 @@ impl SteadyLight {
             return;
         }
         for (lamp, layer) in self.lamps.iter().zip(layers.iter_mut()) {
-            layer.meta[1] = lamp.level - lamp.summed;
+            layer.set_level(lamp.level - lamp.summed);
         }
-        layers.retain(|layer| layer.meta[1].abs() > VISIBLE);
+        layers.retain(|layer| shows(layer.level()));
     }
 }
 
 impl Lamp {
-    fn follow(&mut self, level: f32) {
-        if (level - self.level).abs() <= VISIBLE {
+    fn follow(&mut self, level: Vec3) {
+        if !shows(level - self.level) {
             self.steady_frames = self.steady_frames.saturating_add(1);
         } else {
             self.level = level;
@@ -129,8 +130,12 @@ impl Lamp {
     }
 
     fn shows(&self) -> bool {
-        (self.level - self.summed).abs() > VISIBLE
+        shows(self.level - self.summed)
     }
+}
+
+fn shows(level: Vec3) -> bool {
+    level.abs().max_element() > VISIBLE
 }
 
 fn share_of_picture([left, bottom, right, top]: [f32; 4]) -> f32 {

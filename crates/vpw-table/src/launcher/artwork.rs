@@ -147,8 +147,18 @@ impl Mapping {
     }
 }
 
+/// A backglass the host brings, such as the one in a `.directb2s` file.
+pub struct SuppliedBackglass {
+    pub picture: RgbaImage,
+    /// Where the picture leaves room for the score display, as `[left, top,
+    /// width, height]` fractions of it.
+    pub display: Option<[f32; 4]>,
+}
+
 #[derive(Default)]
 pub(crate) struct Artwork {
+    /// A picture from outside the table, which wins over the rest.
+    pub supplied_backglass: Option<SuppliedBackglass>,
     pub(crate) panels: BTreeMap<Surface, Mapping>,
     pub(super) assets: BTreeMap<String, Vec<u8>>,
 }

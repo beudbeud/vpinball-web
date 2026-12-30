@@ -31,6 +31,14 @@ pub(crate) fn device_limits(defaults: wgpu::Limits, adapter: wgpu::Limits) -> wg
     limits
 }
 
+/// Lowers the largest texture side the device will be asked for, never below
+/// what every pass of the renderer needs. Larger pictures are then scaled down
+/// as they are uploaded.
+pub(crate) fn cap_texture_side(limits: &mut wgpu::Limits, side: u32) {
+    let floor = wgpu::Limits::downlevel_webgl2_defaults().max_texture_dimension_2d;
+    limits.max_texture_dimension_2d = limits.max_texture_dimension_2d.min(side.max(floor));
+}
+
 fn fitted_size(width: u32, height: u32, limits: &wgpu::Limits) -> Option<(u32, u32)> {
     fitted_dimensions(width, height, limits, 4)
 }
@@ -94,6 +102,7 @@ pub(crate) fn create_table_texture(
         name,
         (w, h),
         wgpu::TextureFormat::Rgba8UnormSrgb,
+        1,
         data,
     ))
 }
@@ -130,19 +139,22 @@ pub(crate) fn create_hdr_texture(
         name,
         (w, h),
         wgpu::TextureFormat::Rgba16Float,
+        1,
         bytemuck::cast_slice(&data),
     ))
 }
 
-fn upload(
+/// `data` holds every level, largest first.
+pub(crate) fn upload(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     name: &str,
     (w, h): (u32, u32),
     format: wgpu::TextureFormat,
+    levels: u32,
     data: &[u8],
 ) -> wgpu::Texture {
-    device.create_texture_with_data(
+    let texture = device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {
             label: Some(name),
@@ -151,7 +163,7 @@ fn upload(
                 height: h,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
@@ -160,12 +172,47 @@ fn upload(
         },
         wgpu::util::TextureDataOrder::LayerMajor,
         data,
-    )
+    );
+    release_staging(device, queue, data.len());
+    texture
 }
+
+/// Hands a large upload to the GPU at once and frees its temporary copy.
+///
+/// Native wgpu keeps the staging copy of every written texture until the next
+/// submission, and a table is uploaded in full before its first frame. On a
+/// modern table that is gigabytes held twice, in the same memory as everything
+/// else on an integrated GPU. A browser manages its own staging memory.
+#[cfg(not(target_arch = "wasm32"))]
+fn release_staging(device: &wgpu::Device, queue: &wgpu::Queue, bytes: usize) {
+    /// Small pictures are left to pile up: waiting for each costs more time
+    /// than their copies cost memory.
+    const LARGE_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
+    if bytes < LARGE_UPLOAD_BYTES {
+        return;
+    }
+    queue.submit(None);
+    if let Err(error) = device.poll(wgpu::PollType::wait_indefinitely()) {
+        log::warn!("could not wait for a texture upload: {error}");
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn release_staging(_: &wgpu::Device, _: &wgpu::Queue, _: usize) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_texture_cap_scales_pictures_but_keeps_the_renderer_working() {
+        let mut limits = limits(8192, 1 << 30);
+        cap_texture_side(&mut limits, 4096);
+        assert_eq!(fitted_size(8192, 4096, &limits), Some((4096, 2048)));
+        assert_eq!(fitted_size(1024, 512, &limits), Some((1024, 512)));
+        cap_texture_side(&mut limits, 16);
+        assert_eq!(limits.max_texture_dimension_2d, 2048);
+    }
 
     fn limits(side: u32, bytes: u64) -> wgpu::Limits {
         device_limits(

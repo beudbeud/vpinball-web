@@ -412,7 +412,9 @@ impl GameCabinet {
             backbox: false,
             scenery: false,
             hide_in_room: self.room_has_body,
+            hidden: false,
             culled: false,
+            cut_out: false,
         };
         let head = (self.head_indices > 0).then(|| Batch {
             first_index,

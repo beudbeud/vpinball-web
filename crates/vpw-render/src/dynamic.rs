@@ -208,6 +208,7 @@ impl DynamicParts {
         parts.script_images = crate::script_images::ScriptImages::new(
             scene.images.iter().map(std::borrow::Cow::Borrowed),
             images,
+            &Default::default(),
         );
         parts
     }

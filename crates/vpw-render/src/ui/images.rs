@@ -1,5 +1,6 @@
 use super::{Instance, UiRenderer};
 use crate::GpuContext;
+use std::ops::Range;
 use vpw_math::Vec2;
 use vpw_ui::Rect;
 
@@ -88,6 +89,51 @@ impl UiRenderer {
             ],
         });
         self.images.insert(key.into(), Image { texture, bind });
+    }
+
+    /// Writes a rectangle of `pixels`, a whole picture of the given size, into
+    /// the backglass. Says whether it did.
+    pub(crate) fn redraw_backglass(
+        &self,
+        gpu: &GpuContext,
+        (width, height): (u32, u32),
+        pixels: &[u8],
+        columns: Range<u32>,
+        rows: Range<u32>,
+    ) -> bool {
+        let Some(image) = self.images.get(vpw_ui::interface::BACKGLASS_IMAGE) else {
+            return false;
+        };
+        if (image.texture.width(), image.texture.height()) != (width, height)
+            || pixels.len() != width as usize * height as usize * 4
+            || columns.is_empty()
+            || rows.is_empty()
+            || columns.end > width
+            || rows.end > height
+        {
+            return false;
+        }
+        let mut target = image.texture.as_image_copy();
+        target.origin = wgpu::Origin3d {
+            x: columns.start,
+            y: rows.start,
+            z: 0,
+        };
+        gpu.queue.write_texture(
+            target,
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: (u64::from(rows.start) * u64::from(width) + u64::from(columns.start)) * 4,
+                bytes_per_row: Some(4 * width),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: columns.end - columns.start,
+                height: rows.end - rows.start,
+                depth_or_array_layers: 1,
+            },
+        );
+        true
     }
 
     pub(crate) fn release_backglass(&mut self) {

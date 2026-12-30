@@ -6,7 +6,7 @@
 //! before the engine was really 3D. Here there is a perspective camera and
 //! nothing else; parity with the layout modes comes later.
 
-use vpw_math::{Mat4, Vec3};
+use vpw_math::{Mat4, Vec2, Vec3};
 
 /// How the camera turns the world into a picture.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,7 +66,30 @@ pub struct Camera {
     pub layback: f32,
     pub near: f32,
     pub far: f32,
+    /// Stretches the picture over the screen. See [`Self::fill_screen`].
+    pub fill: Fill,
 }
+
+/// A scale and then a shift of the finished picture, in units of half a
+/// screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fill {
+    pub scale: Vec2,
+    pub shift: Vec2,
+}
+
+impl Default for Fill {
+    fn default() -> Self {
+        Self {
+            scale: Vec2::ONE,
+            shift: Vec2::ZERO,
+        }
+    }
+}
+
+/// How much wider than it is a table may be drawn. Authors stretch theirs by
+/// about a third to fill an upright 16:9 screen.
+const MOST_STRETCH: f32 = 1.45;
 
 /// The named places a player looks at the machine from.
 ///
@@ -252,6 +275,7 @@ impl Default for Camera {
             layback: 0.0,
             near: 10.0,
             far: 20_000.0,
+            fill: Fill::default(),
         }
     }
 }
@@ -492,6 +516,9 @@ impl Camera {
         camera = Self::fit_legacy(camera, &points, fit_aspect);
         camera.distance *= 1.018;
         camera.bracket_depth(&points);
+        if view == View::Cabinet {
+            camera.fill_screen(playfield, aspect);
+        }
         camera
     }
 
@@ -988,6 +1015,37 @@ impl Camera {
     }
 
     pub fn view_projection(&self, aspect: f32) -> Mat4 {
-        self.projection(aspect) * self.view()
+        let Fill { scale, shift } = self.fill;
+        Mat4::from_translation(shift.extend(0.0))
+            * Mat4::from_scale(scale.extend(1.0))
+            * self.projection(aspect)
+            * self.view()
+    }
+
+    /// Brings the near edge of the playfield to the bottom of the screen, and
+    /// its sides to the sides of the screen, for a monitor that takes the
+    /// place of the playfield. Tables carry a scale for this, tuned by hand to
+    /// the screen of their author. A screen of quite another shape keeps the
+    /// table's proportions.
+    fn fill_screen(&mut self, (min, max): (Vec3, Vec3), aspect: f32) {
+        self.fill = Fill::default();
+        let picture = self.view_projection(aspect);
+        let [left, right] = [min.x, max.x]
+            .map(|x| picture.project_point3(Vec3::new(x, max.y, min.z)))
+            .map(|point| point.truncate());
+        let bottom = left.y.min(right.y);
+        let width = right.x - left.x;
+        if !(bottom.is_finite() && width.is_finite()) || bottom >= 0.0 || width <= 0.0 {
+            return;
+        }
+        // The top stays: ramps and the back wall rise above the far edge.
+        let tall = 2.0 / (1.0 - bottom);
+        let wide = 2.0 / width;
+        let stretched = (1.0 / MOST_STRETCH..=MOST_STRETCH).contains(&(wide / tall));
+        let scale = Vec2::new(if stretched { wide } else { tall }, tall);
+        self.fill = Fill {
+            scale,
+            shift: Vec2::new(-(left.x + right.x) * 0.5 * scale.x, 1.0 - tall),
+        };
     }
 }

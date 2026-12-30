@@ -147,6 +147,7 @@ fn floor_with_lamp() -> Scene {
         backdrop_color: [0.0; 3],
         score_windows: Default::default(),
         head_windows: Vec::new(),
+        display_panel: None,
         lighting: Lighting {
             lights: [Vec3::new(0.0, 0.0, 800.0), Vec3::new(0.0, 0.0, 800.0)],
             emission: [0.4, 0.4, 0.4],

@@ -1,0 +1,32 @@
+[package]
+name = "vpw-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Plays Visual Pinball tables in a native window, without a browser"
+
+[[bin]]
+name = "vpinball"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+cpal = "0.18.2"
+env_logger = { version = "0.11", default-features = false }
+gilrs = "0.11.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
+log = "0.4"
+pollster = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+softbuffer = "0.4"
+vpin = "0.27.0"
+vpw-game = { version = "0.1.0", path = "../vpw-game" }
+vpw-math.workspace = true
+vpw-physics.workspace = true
+vpw-presentation = { version = "0.1.0", path = "../vpw-presentation" }
+vpw-render.workspace = true
+vpw-table = { version = "0.1.0", path = "../vpw-table" }
+vpw-ui = { path = "../vpw-ui" }
+winit = "0.30.13"

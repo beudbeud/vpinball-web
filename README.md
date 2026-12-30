@@ -124,6 +124,18 @@ On a phone the same controls are on screen: the flippers are the two buttons
 at the bottom corners, the plunger is dragged down and released, and the coin
 and start buttons are where a cabinet keeps them.
 
+## Playing it without a browser
+
+On Linux the same engine also builds as a native executable:
+
+```sh
+cargo build --release --locked -p vpw-desktop
+./target/release/vpinball path/to/table.vpx
+```
+
+It can put the score display and the backglass on screens of their own. See
+[docs/desktop-player.md](docs/desktop-player.md).
+
 ## Settings
 
 Four tabs, so that looking for the flipper keys does not mean scrolling past
@@ -185,6 +197,8 @@ crates/
   vpw-render    WebGPU renderer (replaces src/renderer/)
   vpw-table     Reading .vpx: metadata, ROM detection and geometry
   vpw-package   Direct VPB reads for native and WASM, lossless packaging CLI
+  vpw-presentation  What every host shares to put a running game on screen
+  vpw-desktop   Native Linux player, the `vpinball` executable
   vpw-bus       Memory bus trait, shared by the CPUs
   vpw-m6800     Motorola MC6800/MC6808 CPU (the one in Williams System 11)
   vpw-m6809     Motorola MC6809 CPU (the CS sound board, and the WPC families)

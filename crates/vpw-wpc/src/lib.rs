@@ -314,6 +314,13 @@ impl Wpc {
         self.run_cycles((seconds * f64::from(CPU_CLOCK_HZ)) as u64)
     }
 
+    /// Gives the DCS sound board, if there is one, a thread of its own. Worth
+    /// doing after the boot, where the two processors wait for each other.
+    pub fn run_sound_on_own_thread(&mut self) {
+        let board = self.bus.asic.dcs.take();
+        self.bus.asic.dcs = board.map(crate::dcs::SoundBoard::on_own_thread);
+    }
+
     /// Opens or closes a playfield switch, using Williams' numbering.
     pub fn set_switch(&mut self, number: u8, closed: bool) -> bool {
         self.bus.asic.set_switch(number, closed)

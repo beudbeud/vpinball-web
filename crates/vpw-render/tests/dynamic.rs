@@ -103,6 +103,7 @@ fn floor_scene() -> Scene {
         backdrop_color: [0.0; 3],
         score_windows: Default::default(),
         head_windows: Vec::new(),
+        display_panel: None,
         lighting: Lighting {
             lights: [Vec3::new(0.0, 0.0, 800.0), Vec3::new(0.0, 0.0, 800.0)],
             emission: [1.0, 1.0, 1.0],
@@ -1094,4 +1095,39 @@ fn cached_reflections_match_a_full_redraw_as_the_ball_moves_and_disappears() {
         frames(gpu, &mut uploaded)[1] != reference[1],
         "the ball must have a visible reflection in the reference frame"
     );
+}
+
+/// Filling the depth buffer first is about speed. It must not show, not even
+/// through the holes of a picture that cuts its own shape out.
+#[test]
+fn drawing_depth_first_does_not_change_the_picture() {
+    let Some(mut held) = gpu() else { return };
+    let gpu = &mut *held;
+    let mut scene = floor_scene();
+    scene.images.push(vpw_table::geometry::Image {
+        name: "grating".into(),
+        encoded: None,
+        rgba: Some(vec![200, 40, 40, 255, 0, 0, 0, 0]),
+        width: 2,
+        height: 1,
+        has_alpha: true,
+        alpha_test: 0.5,
+        redrawn: false,
+    });
+    let mut grating = scene.meshes[0].clone();
+    grating.name = "Grating".into();
+    grating.image = "grating".into();
+    for vertex in &mut grating.vertices {
+        vertex.pos[2] += 20.0;
+    }
+    scene.meshes.push(grating);
+
+    let uploaded = gpu.upload(&scene);
+    let camera = top_down();
+    let lit_at_once = gpu.render(&uploaded, &camera);
+    gpu.pipeline.depth_first = true;
+    let depth_first = gpu.render(&uploaded, &camera);
+    // The device is shared with the other tests.
+    gpu.pipeline.depth_first = false;
+    assert!(lit_at_once == depth_first, "the two pictures differ");
 }

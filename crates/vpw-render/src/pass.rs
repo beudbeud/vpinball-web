@@ -324,6 +324,18 @@ pub fn draw_full(
 
     pass.set_bind_group(0, &pipeline.frame_bind_group, &[]);
 
+    if pipeline.depth_first {
+        for (shape, culled) in [
+            (&pipeline.opaque_depth, false),
+            (&pipeline.opaque_culled_depth, true),
+        ] {
+            pass.set_pipeline(shape);
+            scene.draw_filtered(&mut pass, |b| {
+                !b.transparent && !b.cut_out && b.culled == culled && filter(b)
+            });
+        }
+    }
+
     pass.set_pipeline(&pipeline.opaque);
     scene.draw_filtered(&mut pass, |b| !b.transparent && !b.culled && filter(b));
     if scene.batches.iter().any(|b| b.culled && filter(b)) {

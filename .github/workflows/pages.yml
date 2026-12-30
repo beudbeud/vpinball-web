@@ -49,6 +49,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The desktop player links against the system's sound and input libraries.
+      - name: Install the desktop player's libraries
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
+
       - name: Formatting
         run: cargo fmt --all --check
 

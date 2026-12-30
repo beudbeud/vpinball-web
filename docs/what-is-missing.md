@@ -193,7 +193,8 @@ Three things it does differently from VPinMAME, all of them on purpose:
 
 - **The board runs on the table's clock**, one millisecond per millisecond,
   instead of on its own thread. Same inputs, same game, every time — which is
-  the only way a ROM can take part in a test.
+  the only way a ROM can take part in a test. The desktop player lets a DCS
+  sound board work on another thread; the result is the same, 20 ms later.
 - **A blank machine primes itself.** A System 11 whose memory does not checksum
   shows `FACTORY SETTING` and waits for the operator. Its own boot code writes
   the defaults on the way there, so the second power-up finds them; a VPinMAME

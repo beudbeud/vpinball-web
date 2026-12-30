@@ -82,6 +82,16 @@ impl ParsedTable {
         })
     }
 
+    /// The table's own script.
+    pub fn script(&self) -> &str {
+        &self.vpx.gamedata.code.string
+    }
+
+    /// Dresses the machine's head in a picture the host found. A table that models its own head keeps it.
+    pub fn supply_backglass(&mut self, backglass: crate::SuppliedBackglass) {
+        self.artwork.supplied_backglass = Some(backglass);
+    }
+
     /// Build static diagnostics with the same authored settings as the game,
     /// without generating render meshes or starting the script.
     pub fn into_physics(self) -> (VPX, geometry::TablePhysics, crate::physics::Collision) {

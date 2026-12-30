@@ -15,3 +15,9 @@ fn vs_main(in : VsIn) -> VsOut {
     out.uv = in.uv;
     return out;
 }
+
+// For the pipelines that only fill the depth buffer.
+@fragment
+fn fs_nothing() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}

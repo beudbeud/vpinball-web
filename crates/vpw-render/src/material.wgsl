@@ -136,7 +136,7 @@ struct VsIn {
 @group(0) @binding(6) var reflected : texture_2d<f32>;
 
 struct VsOut {
-    @builtin(position) clip   : vec4<f32>,
+    @builtin(position) @invariant clip : vec4<f32>,
     @location(0)       world  : vec3<f32>,
     @location(1)       normal : vec3<f32>,
     @location(2)       uv     : vec2<f32>,
@@ -343,18 +343,6 @@ fn clip_reflection(world : vec3<f32>) {
             discard;
         }
     }
-}
-
-// Atlas lights use SRC_ALPHA, ONE and never write depth. Their empty
-// texels need neither a ball shadow nor an HDR destination blend.
-@fragment
-fn fs_additive(in : VsOut) -> @location(0) vec4<f32> {
-    clip_reflection(in.world);
-    let layer = material.base_color * textureSample(tex, samp, in.uv);
-    if (layer.a == 0.0 || all(layer.rgb == vec3<f32>(0.0))) {
-        discard;
-    }
-    return layer * ball_visibility(material.shadow_light, in.world);
 }
 
 @fragment

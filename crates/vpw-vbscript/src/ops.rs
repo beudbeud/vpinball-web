@@ -229,6 +229,10 @@ pub(crate) fn binary_variants(op: BinOp, lhs: &Value, rhs: &Value) -> Result<Val
 
 /// Compare scalar operands after resolving their expression types.
 ///
+/// A string that is no number is greater than any number, as Variants compare
+/// in the original. JP's original tables count on it: their `ExpandLine` asks
+/// whether `Len(text) > Space(20)`, and has to be told no.
+///
 /// `Empty` is a special case in both directions: it equals `0` and it equals
 /// `""`, which is how `If x = "" Then` works on a variable that was never
 /// assigned.
@@ -251,6 +255,8 @@ fn compare(op: BinOp, lhs: &Value, rhs: &Value, variants: bool) -> Result<Value>
                 Value::Integer(_) | Value::Long(_) | Value::Double(_) | Value::Bool(_),
                 Value::Str(_),
             ) if variants => Less,
+            (Value::Str(_), _) if lhs.to_number().is_err() && rhs.to_number().is_ok() => Greater,
+            (_, Value::Str(_)) if rhs.to_number().is_err() && lhs.to_number().is_ok() => Less,
             _ => {
                 let (a, b) = (lhs.to_number()?, rhs.to_number()?);
                 // NaN cannot come from a script's arithmetic —division raises
@@ -343,6 +349,17 @@ mod tests {
         assert_eq!(num(b(Add, Value::Long(1), Value::str("2"))), 3.0);
         // A number and a word do not.
         assert!(binary(Add, &Value::Long(1), &Value::str("a")).is_err());
+    }
+
+    #[test]
+    fn a_word_is_greater_than_any_number() {
+        let spaces = || Value::str("    ");
+        assert!(!truth(b(Gt, Value::Long(25), spaces())));
+        assert!(truth(b(Lt, Value::Long(25), spaces())));
+        assert!(truth(b(Gt, spaces(), Value::Long(25))));
+        assert!(!truth(b(Eq, Value::Long(0), Value::str("zero"))));
+        // A string that is a number still compares as one.
+        assert!(truth(b(Lt, Value::str("9"), Value::Long(10))));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crate::flashers::Flashers;
 use crate::lights::Lights;
 use crate::pipeline::TablePipeline;
 use crate::post::Post;
+use crate::prepared::PreparedPictures;
 use crate::scene::{GpuScene, SceneStats};
 use crate::{FrameError, GpuContext, GpuInitError};
 use vpw_math::Vec3;
@@ -109,7 +110,18 @@ impl TableRenderer {
         width: u32,
         height: u32,
     ) -> Result<Self, GpuInitError> {
-        let gpu = GpuContext::new(target, width, height).await?;
+        Self::with_options(target, width, height, crate::DeviceOptions::default()).await
+    }
+
+    /// The same, on a device with limits. The surface is a texture too, so a
+    /// texture cap must cover the largest window.
+    pub async fn with_options(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+        options: crate::DeviceOptions,
+    ) -> Result<Self, GpuInitError> {
+        let gpu = GpuContext::new(target, width, height, options).await?;
         // What the passes draw into, decided once from what this device can
         // actually draw into. See [`crate::post::hdr_format`].
         let hdr = gpu.hdr_format;
@@ -130,6 +142,7 @@ impl TableRenderer {
         // screen, so both it and the lights are built for that format. Only the
         // final composite targets the surface.
         let mut pipeline = TablePipeline::new(&gpu.device, &gpu.queue, hdr, samples);
+        pipeline.depth_first = options.depth_first;
         pipeline.set_probes(
             &gpu.device,
             post.transmission_view(),
@@ -610,10 +623,12 @@ impl TableRenderer {
         scene: &vpw_table::geometry::Scene,
         animated: &[vpw_table::animation::AnimatedPart],
     ) {
-        let cache = self.upload_table(scene, animated);
+        let prepared = PreparedPictures::default();
+        let cache = self.upload_table(scene, animated, &prepared);
         self.install_images(crate::script_images::ScriptImages::new(
             scene.images.iter().map(std::borrow::Cow::Borrowed),
             cache,
+            &prepared,
         ));
     }
 
@@ -624,7 +639,18 @@ impl TableRenderer {
         scene: vpw_table::geometry::Scene,
         animated: &[vpw_table::animation::AnimatedPart],
     ) -> Option<f32> {
-        let cache = self.upload_table(&scene, animated);
+        self.load_prepared_game(scene, animated, &PreparedPictures::default())
+    }
+
+    /// The same, with pictures a [`crate::prepared::PictureStore`] has already
+    /// decoded.
+    pub fn load_prepared_game(
+        &mut self,
+        scene: vpw_table::geometry::Scene,
+        animated: &[vpw_table::animation::AnimatedPart],
+        prepared: &PreparedPictures,
+    ) -> Option<f32> {
+        let cache = self.upload_table(&scene, animated, prepared);
         // A VR cabinet may own the head and have no mesh referencing the HUD glass.
         let key = vpw_table::backglass::BACKGLASS_IMAGE;
         if let Some(gpu_scene) = self.scene.as_mut()
@@ -666,6 +692,7 @@ impl TableRenderer {
         self.install_images(crate::script_images::ScriptImages::new(
             scene.images.into_iter().map(std::borrow::Cow::Owned),
             cache,
+            prepared,
         ));
         let texture = backglass?;
         let aspect = texture.width() as f32 / texture.height() as f32;
@@ -675,6 +702,51 @@ impl TableRenderer {
         });
         painter.bind_image(gpu, vpw_ui::interface::BACKGLASS_IMAGE, texture);
         Some(aspect)
+    }
+
+    /// Redraws part of the artwork on the head, and of its copy in the
+    /// interface, for a host that lights it. `rgba` is the whole picture; one
+    /// that is not the size of the artwork is ignored.
+    pub fn redraw_backglass(
+        &mut self,
+        size: (u32, u32),
+        rgba: &[u8],
+        columns: std::ops::Range<u32>,
+        rows: std::ops::Range<u32>,
+    ) {
+        let Some(painter) = &self.ui else { return };
+        if painter.redraw_backglass(&self.gpu, size, rgba, columns, rows) {
+            self.reflection_cache
+                .texture_changed(vpw_table::backglass::BACKGLASS_IMAGE);
+        }
+    }
+
+    /// Whether the head of the machine has a score display on show.
+    pub fn machine_display_shown(&self) -> bool {
+        self.scene.as_ref().is_some_and(|scene| {
+            scene
+                .batches
+                .iter()
+                .any(|batch| batch.image == vpw_table::backbox::DISPLAY_IMAGE && !batch.hidden)
+        })
+    }
+
+    /// Shows or hides the score display on the head of the machine, for a host
+    /// that has a larger one on screen. Score windows cut into a glass stay:
+    /// they are part of its artwork.
+    pub fn show_machine_display(&mut self, shown: bool) {
+        let Some(scene) = &mut self.scene else { return };
+        let mut changed = false;
+        for batch in &mut scene.batches {
+            if batch.image == vpw_table::backbox::DISPLAY_IMAGE && batch.hidden == shown {
+                batch.hidden = !shown;
+                changed = true;
+            }
+        }
+        if changed {
+            self.reflection_cache.invalidate();
+            self.invalidate_flat();
+        }
     }
 
     fn install_images(&mut self, images: crate::script_images::ScriptImages) {
@@ -722,14 +794,54 @@ impl TableRenderer {
         }
     }
 
+    /// Uploads the prepared pictures the scene shows from the start. The others
+    /// wait on disk until the script asks for them.
+    fn upload_prepared(
+        &self,
+        scene: &vpw_table::geometry::Scene,
+        animated: &[vpw_table::animation::AnimatedPart],
+        prepared: &PreparedPictures,
+    ) -> crate::scene::SceneImages {
+        let mut images = crate::scene::SceneImages::default();
+        let shown: std::collections::HashSet<String> = scene
+            .meshes
+            .iter()
+            .chain(animated.iter().map(|part| &part.mesh))
+            .map(|mesh| &mesh.image)
+            .chain(
+                scene
+                    .flashers
+                    .iter()
+                    .flat_map(|f| [&f.state.image_a, &f.state.image_b]),
+            )
+            .chain([&scene.backdrop_image])
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        for (name, picture) in prepared.iter() {
+            let Some(image) = scene.image(name) else {
+                continue;
+            };
+            images.alpha.insert(image.name.clone(), picture.translucent);
+            if shown.contains(name)
+                && let Some(texture) =
+                    picture.upload(&self.gpu.device, &self.gpu.queue, &image.name)
+            {
+                let view = texture.create_view(&Default::default());
+                images.textures.insert(image.name.clone(), (texture, view));
+            }
+        }
+        images
+    }
+
     fn upload_table(
         &mut self,
         scene: &vpw_table::geometry::Scene,
         animated: &[vpw_table::animation::AnimatedPart],
+        prepared: &PreparedPictures,
     ) -> crate::scene::SceneImages {
         self.transmission = Default::default();
         self.reflection_cache.stats = Default::default();
-        let mut images = crate::scene::SceneImages::default();
+        let mut images = self.upload_prepared(scene, animated, prepared);
         let gpu_scene = GpuScene::upload_with_images(
             &self.gpu.device,
             &self.gpu.queue,
@@ -1080,11 +1192,26 @@ impl TableRenderer {
     }
 
     pub fn set_performance_monitor(&mut self, enabled: bool) {
+        // A new timer would throw away the measurement under way.
+        if enabled == self.pipeline.timer.is_some() {
+            return;
+        }
         self.pipeline.timer = if enabled {
             crate::timing::Timer::new(&self.gpu.device)
         } else {
             None
         };
+    }
+
+    /// How long the last frame waited for the display to free an image. Always
+    /// zero in a browser, which does its waiting between frames.
+    pub fn display_wait(&self) -> std::time::Duration {
+        self.gpu.display_wait
+    }
+
+    /// The compressed pictures this device reads, if it was asked to.
+    pub fn picture_compression(&self) -> Option<crate::prepared::BlockFormats> {
+        crate::prepared::BlockFormats::supported(self.gpu.device.features())
     }
 
     pub fn gpu_times(&self) -> Option<crate::GpuTimes> {

@@ -102,6 +102,7 @@ fn missing_opposite_side_does_not_invent_a_mirrored_print() {
             ),
         ]),
         assets: BTreeMap::from([(key, bytes.into_inner())]),
+        ..Default::default()
     };
     let prints = art.resolve(&[]);
     assert_eq!(

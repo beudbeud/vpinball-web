@@ -1,4 +1,5 @@
 //! Textures referenced by VPX scripts, including names assembled at runtime.
+use crate::prepared::{PreparedPicture, PreparedPictures};
 use crate::scene::{SceneImages, create_image_texture, has_alpha_cached};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -20,6 +21,11 @@ pub(crate) struct Picture {
 
 enum Source {
     Pending(Image),
+    Prepared {
+        picture: PreparedPicture,
+        name: String,
+        alpha_test: f32,
+    },
     Ready(Picture),
     Failed,
 }
@@ -30,7 +36,11 @@ enum Source {
 pub(crate) struct ScriptImages(Shared<Mutex<HashMap<String, Source>>>);
 
 impl ScriptImages {
-    pub fn new<'a>(images: impl Iterator<Item = Cow<'a, Image>>, mut cache: SceneImages) -> Self {
+    pub fn new<'a>(
+        images: impl Iterator<Item = Cow<'a, Image>>,
+        mut cache: SceneImages,
+        prepared: &PreparedPictures,
+    ) -> Self {
         let mut sources = HashMap::new();
         for image in images {
             if image.redrawn || image.name.is_empty() {
@@ -48,6 +58,16 @@ impl ScriptImages {
                         },
                         translucent: has_alpha_cached(&mut cache.alpha, Some(&image)),
                     })
+                } else if let Some(picture) = prepared.get(&image.name) {
+                    Source::Prepared {
+                        picture: picture.clone(),
+                        name: image.name.clone(),
+                        alpha_test: if image.has_alpha {
+                            image.alpha_test
+                        } else {
+                            -1.0
+                        },
+                    }
                 } else {
                     // Keep only assets without a GPU copy. On the player path
                     // these move out of the scene without copying encoded bytes.
@@ -76,6 +96,21 @@ impl ScriptImages {
                         -1.0
                     },
                     translucent,
+                }),
+                None => Source::Failed,
+            };
+        }
+        if let Source::Prepared {
+            picture,
+            name,
+            alpha_test,
+        } = source
+        {
+            *source = match picture.upload(device, queue, name) {
+                Some(texture) => Source::Ready(Picture {
+                    view: texture.create_view(&Default::default()),
+                    alpha_test: *alpha_test,
+                    translucent: picture.translucent,
                 }),
                 None => Source::Failed,
             };

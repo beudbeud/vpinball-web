@@ -19,6 +19,13 @@ pub struct TablePipeline {
     /// The opaque pipeline with back faces culled, for the batches the
     /// original culls. See `Batch::culled`.
     pub opaque_culled: wgpu::RenderPipeline,
+    /// The two above writing depth alone. See [`Self::depth_first`].
+    pub(crate) opaque_depth: wgpu::RenderPipeline,
+    pub(crate) opaque_culled_depth: wgpu::RenderPipeline,
+    /// Whether the opaque geometry goes through the depth buffer on its own
+    /// before it is lit. The material shader is expensive and a table is many
+    /// surfaces deep, so this trades triangles for the pixels nobody sees.
+    pub depth_first: bool,
     pub blended: wgpu::RenderPipeline,
     /// The same two, for the pieces that carry a model matrix. They differ from
     /// the static ones only in the vertex stage and in having a third bind
@@ -204,7 +211,13 @@ impl TablePipeline {
         let sprite = sprite_pipeline("vpw-sprite", Some(wgpu::BlendState::ALPHA_BLENDING));
 
         let shader = make_module("vpw-table-shader", include_str!("table_vs.wgsl"));
-        let dynamic_shader = make_module("vpw-dynamic-shader", include_str!("dynamic_vs.wgsl"));
+        let dynamic_shader = make_module(
+            "vpw-dynamic-shader",
+            concat!(
+                include_str!("dynamic_vs.wgsl"),
+                include_str!("light_layer.wgsl")
+            ),
+        );
 
         let env_texture = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -333,43 +346,47 @@ impl TablePipeline {
         });
 
         let vertex_attrs = [Some(GpuVertex::layout())];
-        // The benchmark reference predates the read-only depth entry points.
-        let legacy = !material.contains("fn fs_blended(");
+        /// The entry points of a pipeline, and what it writes besides depth.
+        ///
+        /// Color only: the destination alpha is left exactly as the clear left
+        /// it. Blending still uses the alpha the shader returns —that comes
+        /// from the source, not the destination— but the final image ends up
+        /// opaque instead of full of holes wherever there are translucent
+        /// parts.
+        type Stages = (&'static str, &'static str, wgpu::ColorWrites);
+        const SURFACE: Stages = ("vs_main", "fs_main", wgpu::ColorWrites::COLOR);
+        const LAYER: Stages = ("vs_layer", "fs_layer", wgpu::ColorWrites::COLOR);
+        const DEPTH: Stages = ("vs_main", "fs_nothing", wgpu::ColorWrites::empty());
+        // Surfaces that write no depth, whose empty fragments can be skipped.
+        // The benchmark reference predates their entry point.
+        let see_through: Stages = if material.contains("fn fs_blended(") {
+            ("vs_main", "fs_blended", wgpu::ColorWrites::COLOR)
+        } else {
+            SURFACE
+        };
         let make_with = |name: &str,
                          module: &wgpu::ShaderModule,
+                         (vertex_stage, fragment_stage, write_mask): Stages,
                          pipeline_layout: &wgpu::PipelineLayout,
                          blend: Option<wgpu::BlendState>,
                          depth_write: bool,
                          cull: Option<wgpu::Face>| {
-            let fragment = if depth_write || legacy {
-                "fs_main"
-            } else if blend == Some(wgpu::BlendState::ALPHA_BLENDING) {
-                "fs_blended"
-            } else {
-                "fs_additive"
-            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(name),
                 layout: Some(pipeline_layout),
                 vertex: wgpu::VertexState {
                     module,
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(vertex_stage),
                     buffers: &vertex_attrs,
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module,
-                    entry_point: Some(fragment),
+                    entry_point: Some(fragment_stage),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: color_format,
                         blend,
-                        // Color only: the destination alpha is left exactly
-                        // as the clear left it. Blending still uses the alpha
-                        // the shader returns —that comes from the source, not
-                        // the destination— but the final image ends up opaque
-                        // instead of full of holes wherever there are
-                        // translucent parts.
-                        write_mask: wgpu::ColorWrites::COLOR,
+                        write_mask,
                     })],
                     compilation_options: Default::default(),
                 }),
@@ -513,18 +530,39 @@ impl TablePipeline {
             env_height: envmap.height,
             envmap,
             clear: crate::pass::CLEAR,
-            opaque: make_with("vpw-opaque", &shader, &layout, None, true, None),
+            opaque: make_with("vpw-opaque", &shader, SURFACE, &layout, None, true, None),
             opaque_culled: make_with(
                 "vpw-opaque-culled",
                 &shader,
+                SURFACE,
                 &layout,
                 None,
                 true,
                 Some(wgpu::Face::Back),
             ),
+            opaque_depth: make_with(
+                "vpw-opaque-depth",
+                &shader,
+                DEPTH,
+                &layout,
+                None,
+                true,
+                None,
+            ),
+            opaque_culled_depth: make_with(
+                "vpw-opaque-culled-depth",
+                &shader,
+                DEPTH,
+                &layout,
+                None,
+                true,
+                Some(wgpu::Face::Back),
+            ),
+            depth_first: false,
             blended: make_with(
                 "vpw-transparent",
                 &shader,
+                see_through,
                 &layout,
                 Some(wgpu::BlendState::ALPHA_BLENDING),
                 false,
@@ -533,6 +571,7 @@ impl TablePipeline {
             dynamic_opaque: make_with(
                 "vpw-dynamic-opaque",
                 &dynamic_shader,
+                SURFACE,
                 &dynamic_layout,
                 None,
                 true,
@@ -541,6 +580,7 @@ impl TablePipeline {
             dynamic_blended: make_with(
                 "vpw-dynamic-transparent",
                 &dynamic_shader,
+                see_through,
                 &dynamic_layout,
                 Some(wgpu::BlendState::ALPHA_BLENDING),
                 false,
@@ -549,6 +589,7 @@ impl TablePipeline {
             dynamic_blended_depth: make_with(
                 "vpw-dynamic-transparent-depth",
                 &dynamic_shader,
+                SURFACE,
                 &dynamic_layout,
                 Some(wgpu::BlendState::ALPHA_BLENDING),
                 true,
@@ -557,6 +598,7 @@ impl TablePipeline {
             dynamic_additive: make_with(
                 "vpw-dynamic-additive",
                 &dynamic_shader,
+                LAYER,
                 &dynamic_layout,
                 // `SRCBLEND = SRC_ALPHA`, `DESTBLEND = ONE`, `BLENDOP = ADD`
                 // — the original's `EnableAlphaBlend(true)`

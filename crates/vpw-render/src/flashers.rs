@@ -361,6 +361,7 @@ impl Flashers {
         self.script_images = crate::script_images::ScriptImages::new(
             scene.images.iter().map(std::borrow::Cow::Borrowed),
             cache,
+            &Default::default(),
         );
     }
 

@@ -203,6 +203,7 @@ fn scene(image: &str, image_mode: bool, surface_image: &str, state: f32) -> Scen
         backdrop_color: [0.0; 3],
         score_windows: Default::default(),
         head_windows: Vec::new(),
+        display_panel: None,
         flashers: Vec::new(),
     }
 }

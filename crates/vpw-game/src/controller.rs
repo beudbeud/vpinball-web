@@ -36,6 +36,9 @@
 //! stays deterministic: same inputs, same game, every time. That is worth more
 //! than the parallelism on a machine that has to run the physics anyway, and it
 //! is the only way the ROM can take part in a reproducible test.
+//!
+//! A host may let a DCS sound board work on another thread, which keeps all of
+//! that: see [`crate::Resources::sound_thread`].
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -601,6 +604,8 @@ pub struct Machine {
     /// Board time owed, in seconds. The board runs at 1 MHz and the game loop
     /// hands it a millisecond at a time.
     owed: Cell<f64>,
+    /// See [`crate::Resources::sound_thread`].
+    sound_thread: bool,
 }
 
 mod mech;
@@ -620,6 +625,14 @@ impl Machine {
             seen_gi: RefCell::new(Vec::new()),
             mechanisms: RefCell::default(),
             owed: Cell::new(0.0),
+            sound_thread: false,
+        }
+    }
+
+    pub fn with_sound_thread(sound_thread: bool) -> Self {
+        Self {
+            sound_thread,
+            ..Self::new()
         }
     }
 
@@ -793,12 +806,12 @@ impl Machine {
                     .position(|(name, _)| name == game.image)
                     .ok_or_else(|| format!("{} missing from ZIP", game.image))?;
                 let (_, image) = images.swap_remove(index);
-                *self.board.borrow_mut() = Hardware::Wpc(game.boot_with_images(
-                    &image,
-                    cmos,
-                    images,
-                    vpw_s11::DEFAULT_AUDIO_RATE,
-                )?);
+                let mut machine =
+                    game.boot_with_images(&image, cmos, images, vpw_s11::DEFAULT_AUDIO_RATE)?;
+                if self.sound_thread {
+                    machine.run_sound_on_own_thread();
+                }
+                *self.board.borrow_mut() = Hardware::Wpc(machine);
             }
             Which::S11(game) => {
                 self.load_s11(game, set, &images, cmos)?;
@@ -1236,6 +1249,16 @@ impl Machine {
     /// script that is supposed to be reading them.
     pub fn solenoid_fired(&self, number: u8) -> bool {
         self.board.borrow().solenoid_fired(number)
+    }
+
+    /// Whether a general illumination string is lit, counted from one, without
+    /// consuming the change record. A string the board does not switch is not.
+    pub fn illumination_string_lit(&self, number: u8) -> bool {
+        let strings = self.board.borrow().gi();
+        usize::from(number)
+            .checked_sub(1)
+            .and_then(|index| strings.get(index))
+            .is_some_and(|level| *level >= 0.5)
     }
 
     /// What the solenoid drivers are being told this instant, unsmoothed.

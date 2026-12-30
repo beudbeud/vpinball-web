@@ -210,7 +210,7 @@ is what a cabinet has and this does not.
   plasma panel is a light, not a lit thing, and through the light loop it
   vanished into the dark room the table asked for
 - tone-mapper selection and the colour-grade LUT
-- decals, text boxes, display reels, light sequences, editor-placed balls,
+- decals, text boxes, display reels, editor-placed balls,
   built-in-shape primitives (posts and pegs with no mesh are invisible
   *and* have no collider)
 - per-primitive colour/alpha/additive blend, normal maps, depth bias,

@@ -104,6 +104,7 @@ fn floor_scene() -> Scene {
         backdrop_color: [0.0; 3],
         score_windows: Default::default(),
         head_windows: Vec::new(),
+        display_panel: None,
         physics: vpw_table::geometry::TablePhysics {
             profile: Default::default(),
             slope_deg: 6.0,

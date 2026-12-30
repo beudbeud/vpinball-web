@@ -67,7 +67,7 @@ pub fn media_key(script: &str) -> Option<String> {
 
 /// Analyses a table's VBScript and determines which ROM it needs.
 pub fn detect(script: &str) -> RomRequirement {
-    let code = strip_comments(script);
+    let code = without_script_displays(&strip_comments(script));
     let lower = code.to_ascii_lowercase();
 
     let mut names = Vec::new();
@@ -140,6 +140,29 @@ fn uses_pinmame(line: &str, in_display: bool) -> bool {
 pub fn script_serves_balls(script: &str) -> bool {
     let code = strip_comments(script).to_ascii_lowercase();
     code.contains(".createball") || code.contains(".createsizedball")
+}
+
+/// What the script calls the game, with or without a ROM. Folders of extras,
+/// such as PuP packs, go by the same name.
+pub fn game_name(script: &str) -> Option<String> {
+    strip_comments(script)
+        .lines()
+        .find_map(|line| assigned_string(line, "cgamename"))
+        .filter(|name| !name.is_empty())
+}
+
+/// Leaves out the lines that name the game to a display drawn by the script.
+/// `FlexDMD.GameName` and `UltraDMD.GameName` have nothing to do with a ROM.
+fn without_script_displays(code: &str) -> String {
+    code.lines()
+        .filter(|line| {
+            let line = line.to_ascii_lowercase();
+            !line
+                .split_once(".gamename")
+                .is_some_and(|(receiver, _)| receiver.trim_end().ends_with("dmd"))
+        })
+        .flat_map(|line| [line, "\n"])
+        .collect()
 }
 
 /// Strips VBScript comments (`'` to end of line), respecting quotes. Without
@@ -219,6 +242,18 @@ mod tests {
         assert_eq!(detect(script), RomRequirement::NotNeeded);
         assert_eq!(media_key(&format!("{script}\ncGameName = \"other\"")), None);
         assert_eq!(media_key("cGameName = Table.Name"), None);
+    }
+
+    #[test]
+    fn a_display_drawn_by_the_script_needs_no_rom() {
+        let script = r#"Const cGameName = "Daft_Punk"
+            Set FlexDMD = CreateObject("FlexDMD.FlexDMD")
+            FlexDMD.GameName = cGameName"#;
+        assert_eq!(detect(script), RomRequirement::NotNeeded);
+        assert_eq!(
+            detect("Controller.GameName = \"mm_109c\"").zip_file_name(),
+            Some("mm_109c.zip".into())
+        );
     }
 
     #[test]
@@ -379,6 +414,13 @@ mod tests {
             'Const cGameName = ""
         "#;
         assert_eq!(detect(script), RomRequirement::NotNeeded);
+    }
+
+    #[test]
+    fn a_table_without_a_rom_still_has_a_game_name() {
+        let script = "'Const cGameName = \"old\"\nConst cGameName = \"Daft_Punk\"";
+        assert_eq!(game_name(script).as_deref(), Some("Daft_Punk"));
+        assert_eq!(game_name("Const cGameName = \"\""), None);
     }
 
     #[test]

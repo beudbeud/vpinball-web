@@ -188,6 +188,7 @@ fn scene_with(state: f32, name: &str, wall: bool) -> Scene {
         backdrop_color: [0.0; 3],
         score_windows: Default::default(),
         head_windows: Vec::new(),
+        display_panel: None,
         flashers: Vec::new(),
     }
 }

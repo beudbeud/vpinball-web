@@ -655,3 +655,44 @@ fn the_cabinet_view_leans_the_table_back() {
         );
     }
 }
+
+#[test]
+fn the_cabinet_view_fills_an_upright_screen_and_never_distorts_a_wide_one() {
+    let playfield = (Vec3::ZERO, Vec3::new(952.0, 2204.0, 0.0));
+    let camera = |aspect| {
+        let authored = vpw_table::geometry::AuthoredView {
+            inclination: 7.0,
+            fov: 25.0,
+            layback: 60.0,
+            offset: Vec3::ZERO,
+        };
+        Camera::for_game(View::Cabinet, playfield, aspect, &[], authored, None)
+    };
+    let near_edge = |camera: &Camera, aspect| {
+        [playfield.0.x, playfield.1.x]
+            .map(|x| to_screen(camera, Vec3::new(x, playfield.1.y, 0.0), aspect))
+    };
+
+    let upright = 9.0 / 16.0;
+    let filled = camera(upright);
+    let [left, right] = near_edge(&filled, upright);
+    for (reached, edge) in [
+        (left.0, -1.0),
+        (left.1, -1.0),
+        (right.0, 1.0),
+        (right.1, -1.0),
+    ] {
+        assert!((reached - edge).abs() < 1e-3, "{left:?} {right:?}");
+    }
+    for x in [playfield.0.x, playfield.1.x] {
+        let far = Vec3::new(x, playfield.0.y, 0.0);
+        assert!(on_screen(&filled, far, upright), "the far edge was cut off");
+    }
+
+    // On a screen lying down the table would come out three times too wide.
+    let wide = 16.0 / 9.0;
+    let whole = camera(wide);
+    assert!((whole.fill.scale.x - whole.fill.scale.y).abs() < 1e-3);
+    let [left, right] = near_edge(&whole, wide);
+    assert!(left.0 > -1.0 && right.0 < 1.0, "{left:?} {right:?}");
+}

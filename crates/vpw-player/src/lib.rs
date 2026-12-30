@@ -27,9 +27,9 @@ use std::collections::HashMap;
 use vpw_game::controller::RomSource;
 use vpw_game::{Clock, Game, Resources, ScriptLibrary};
 use vpw_physics::FixedStep;
+use vpw_presentation::{QualityGovernor, ScorePanel, draw_display, sync};
 use vpw_render::TableRenderer;
 use vpw_render::camera::View;
-use vpw_render::dot_matrix::draw as dot_raster;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
@@ -199,7 +199,7 @@ struct Player {
     backglass: Option<vpw_render::direct_b2s::Backglass>,
     /// The same, for the copy handed to the page, which asks at its own size
     /// and its own rate.
-    display_sent: Option<(Vec<u16>, u32, u32)>,
+    score_panel: ScorePanel,
     last_ms: f64,
     /// Wall clock at the end of the previous frame's work, so the next one can
     /// say how long we were not running.
@@ -207,28 +207,8 @@ struct Player {
     elapsed_ticks: u64,
     /// The size the page asked for, before the governor's scale.
     full_size: (u32, u32),
-    /// Which rung of [`SCALES`] the renderer is on. See [`Player::govern`].
-    scale_tier: usize,
-    /// Seconds spent comfortably under budget, before daring to climb.
-    calm: u32,
-    /// The fps a step-down was taken at, when that step was taken on the
-    /// fps signal and still awaits judgement. See [`Player::govern`].
-    judging: Option<f64>,
-    /// Seconds the governor sits out after concluding the display, not the
-    /// GPU, is what limits the rate.
-    frozen: u32,
-    /// Seconds since the last climb, saturating. A climb that is followed
-    /// within a few seconds by a drop is a climb that should not have been
-    /// tried, and trying it again every few seconds is a screen that blinks.
-    climbed_ago: u32,
-    /// Seconds left of the no-climbing sentence handed down when a climb
-    /// bounced. The ladder has found its level; let it stand.
-    climb_lockout: u32,
-    /// Whether the governor runs at all. Off, the resolution is the
-    /// player's to choose and the ladder stands at full; some players would
-    /// rather have a slow sharp picture than a fast soft one, and that is
-    /// their call to make.
-    adaptive: bool,
+    /// Trades resolution for frame rate once a second.
+    governor: QualityGovernor,
     /// Whether the game is held still. See [`set_paused`].
     paused: bool,
     interface: vpw_ui::interface::Runtime,
@@ -236,24 +216,6 @@ struct Player {
     next_score: f64,
     touch_switches: touch_switches::TouchSwitches,
 }
-
-/// The rungs of the quality ladder, as fractions of the canvas size.
-///
-/// The first step down costs no pixels at all: it turns the playfield's
-/// reflection probe off (see [`Player::apply_scale`]). The probe is a second
-/// pass over the whole table's geometry, and on a tile-based mobile GPU —
-/// which walks every triangle twice, once to bin and once to draw — it is
-/// the single most expensive thing on the ladder while being the least
-/// visible: a machine on a Snapdragon was geometry-bound, and shrinking the
-/// picture was costing sharpness without buying frames. Losing the mirror
-/// under the ball is the better first trade everywhere.
-///
-/// From there the payoff is quadratic: the bottom rung draws sixteen percent
-/// of the pixels the top one does, which is the difference between fourteen
-/// frames a second on an integrated GPU and sixty. The composite stretches
-/// the smaller picture over the canvas, and a moving pinball hides the
-/// softness far better than it hides a slideshow.
-const SCALES: [f32; 6] = [1.0, 1.0, 0.85, 0.7, 0.55, 0.4];
 
 impl Player {
     /// Whether there is anything to draw for, and the backbuffer size to draw
@@ -293,129 +255,22 @@ impl Player {
         }
     }
 
-    /// Trades pixels for frames, once a second, on the evidence.
-    ///
-    /// The render average is the number that matters: fps saturates at the
-    /// display's refresh and physics runs on its own clock, so only the
-    /// render half says whether the GPU is drowning. Over budget it steps
-    /// down a rung of [`SCALES`] immediately — a slideshow is the worst
-    /// picture quality there is — and it climbs back one rung only after
-    /// three comfortable seconds, so a table that sits at the edge does not
-    /// shimmer between sizes.
+    /// Lets the governor judge the last second.
     fn govern(&mut self) {
         // `VPW_TIER` on the global scope pins the ladder to one rung, so the
         // governor can be exercised from any machine's console:
         // `globalThis.VPW_TIER = 4` in the worker is the slowest GPU there is.
         if let Ok(v) = js_sys::Reflect::get(&js_sys::global(), &"VPW_TIER".into())
-            && let Some(t) = v.as_f64()
+            && let Some(tier) = v.as_f64()
         {
-            let t = (t as usize).min(SCALES.len() - 1);
-            if t != self.scale_tier {
-                self.scale_tier = t;
-                log::trace!("pinned to {:.0}% resolution", SCALES[t] * 100.0);
-                self.apply_scale();
-            }
+            self.governor.pin(&mut self.renderer, tier as usize);
             return;
         }
-        if !self.adaptive {
-            return;
-        }
-        // Two-thirds of a sixty-hertz frame: the render is not the frame's
-        // only tenant, and a budget that spends all sixteen milliseconds on
-        // drawing leaves nothing for the physics and the browser.
-        const OVER_MS: f64 = 11.0;
-        const UNDER_MS: f64 = 5.0;
-        // The fps thresholds are the second signal, and the one that matters
-        // on a weak GPU: `render_ms` is the cost of *encoding* the frame,
-        // and a queue submitted in two milliseconds can still take the GPU
-        // thirty to draw — which shows up nowhere but the frame rate.
-        const SLOW_FPS: f64 = 50.0;
-        const COMFY_FPS: f64 = 57.0;
-
-        if self.frozen > 0 {
-            self.frozen -= 1;
-            return;
-        }
-        self.climbed_ago = self.climbed_ago.saturating_add(1);
-        self.climb_lockout = self.climb_lockout.saturating_sub(1);
-        let avg = self.stats.render_ms_avg;
-        let fps = self.stats.last_fps;
-
-        // Judgement on the previous fps-driven step: if pixels came off and
-        // no frames came back while the encode stayed cheap, the limit is
-        // the display's refresh, not the GPU — put the pixels back and stop
-        // pestering a machine that was never the problem.
-        if let Some(before) = self.judging.take()
-            && fps < before + 3.0
-            && avg < UNDER_MS
-            && self.scale_tier > 0
-        {
-            self.scale_tier -= 1;
-            log::trace!(
-                "no frames gained: back to {:.0}% and standing down for a minute",
-                SCALES[self.scale_tier] * 100.0
-            );
-            self.apply_scale();
-            self.frozen = 60;
-            return;
-        }
-
-        let slow = avg > OVER_MS || (fps > 1.0 && fps < SLOW_FPS);
-        let comfy = avg < UNDER_MS && fps > COMFY_FPS;
-        if slow && self.scale_tier + 1 < SCALES.len() {
-            self.scale_tier += 1;
-            self.calm = 0;
-            if avg <= OVER_MS {
-                self.judging = Some(fps);
-            }
-            // A drop right after a climb convicts the climb: this rung was
-            // tried and did not hold, and every retry is a visible blink —
-            // the surface reconfigures with the canvas. No climbing for a
-            // good while; the ladder has found its level.
-            if self.climbed_ago <= 5 {
-                self.climb_lockout = 300;
-                log::trace!("that resolution did not hold; staying down for a while");
-            }
-            log::trace!(
-                "{fps:.0} fps, render {avg:.1} ms: dropping to {:.0}% resolution",
-                SCALES[self.scale_tier] * 100.0
-            );
-            self.apply_scale();
-        } else if comfy && self.scale_tier > 0 && self.climb_lockout == 0 {
-            self.calm += 1;
-            // Ten comfortable seconds, not three: every transition is a
-            // surface reconfigure the player sees as a blink, so the climb
-            // has to be worth the flash.
-            if self.calm >= 10 {
-                self.scale_tier -= 1;
-                self.calm = 0;
-                self.climbed_ago = 0;
-                log::trace!(
-                    "{fps:.0} fps, render {avg:.1} ms: back up to {:.0}% resolution",
-                    SCALES[self.scale_tier] * 100.0
-                );
-                self.apply_scale();
-            }
-        } else {
-            self.calm = 0;
-        }
-    }
-
-    /// Puts the new rung into effect, inside the renderer: the scene buffers
-    /// shrink and the composite stretches them back over a surface that
-    /// never changes — a scale change used to resize the canvas, and every
-    /// resize reconfigured the surface, which the player saw as a blink.
-    /// From the third rung down the playfield's reflection probe goes too:
-    /// it is a second pass over the whole scene, and its vertex work is the
-    /// cost that fewer pixels cannot shrink.
-    fn apply_scale(&mut self) {
-        // The probe goes first and comes back last: its vertex work is the
-        // cost fewer pixels cannot shrink, and its absence is the softest
-        // loss on the ladder. See [`SCALES`].
-        self.renderer.set_reflection_enabled(self.scale_tier == 0);
-        let ceiling = f32::from(self.renderer.graphics().resolution) / 100.0;
-        self.renderer
-            .set_render_scale((ceiling * SCALES[self.scale_tier]).max(0.4));
+        self.governor.judge(
+            &mut self.renderer,
+            self.stats.render_ms_avg,
+            self.stats.last_fps,
+        );
     }
 
     fn frame(&mut self, now_ms: f64) {
@@ -677,269 +532,6 @@ impl Player {
     }
 }
 
-/// The machine's segments, drawn into an image of the given size.
-///
-/// The one place either destination goes through, so the head in the scene and
-/// the canvas on the page can never be showing different things.
-fn segment_raster(segments: &[u16], size: (u32, u32)) -> vpw_render::segments::Raster {
-    use vpw_render::segments::{Glyph, Row, Style};
-    let (rows, columns) = vpw_table::backbox::DISPLAY_GRID;
-    // Two rows, laid out one after the other exactly as the machine hands them
-    // over: the top one alphanumeric and the bottom one the score.
-    let split = (segments.len() / rows.max(1)).min(segments.len());
-    vpw_render::segments::draw(
-        &[
-            Row {
-                segments: &segments[..split],
-                glyph: Glyph::Alphanumeric,
-            },
-            Row {
-                segments: &segments[split..],
-                glyph: Glyph::Numeric,
-            },
-        ],
-        size,
-        Style {
-            columns,
-            ..Default::default()
-        },
-    )
-}
-
-/// Redraws the machine's score onto the head, if it has changed.
-///
-/// The drawing itself belongs to `vpw_render::segments`, which knows how a
-/// digit is shaped and nothing else. This only decides **when**: the segments
-/// change a few times a second at most, and redrawing a texture sixty times a
-/// second to put the same pixels back is work nobody sees.
-fn draw_display(table: &Game, renderer: &mut TableRenderer, last: &mut Vec<u16>) {
-    // A machine says its score one of two ways and this is where the two meet:
-    // a row of segments, or a panel of dots. Nothing above here knows which
-    // kind of machine it is talking to.
-    let (dots, width, height) = table.machine().dmd();
-    if !dots.is_empty() {
-        // Cheap enough to compare: four thousand bytes against a frame time.
-        // Worth comparing, because uploading a texture that has not changed is
-        // the same picture at the cost of a texture upload.
-        let digest: Vec<u16> = dots
-            .chunks(64)
-            .map(|c| c.iter().map(|&d| u16::from(d)).sum())
-            .collect();
-        if digest == *last {
-            return;
-        }
-        *last = digest;
-        let raster = dot_raster(&dots, width, height, vpw_table::backbox::DISPLAY_PIXELS);
-        renderer.set_display(&raster);
-        // And into the first window on the backdrop, and the first on the
-        // head, if the table has them: a dot matrix is one panel, whatever
-        // the picture painted.
-        renderer.set_score_window(0, &raster);
-        if let Some(hw) = renderer.head_windows().first() {
-            let size = hw.size;
-            renderer.set_head_window(0, &dot_raster(&dots, width, height, size));
-        }
-        // And the same dots to any flasher the table uses as its display —
-        // which is how a 10.8 table puts the DMD on the playfield. Those draw
-        // the dots themselves, so they get the dots and not the picture.
-        renderer.set_dmd(&dots, width, height);
-        return;
-    }
-
-    let segments = table.machine().segments();
-    if segments.is_empty() || segments == *last {
-        return;
-    }
-    last.clone_from(&segments);
-    renderer.set_display(&segment_raster(
-        &segments,
-        vpw_table::backbox::DISPLAY_PIXELS,
-    ));
-    draw_windows(table, renderer, &segments);
-}
-
-/// The score into the windows a picture has for it: the backdrop's, when
-/// the table brings one, and the head's, when it wears a glass with windows.
-///
-/// One window gets the whole panel; two get a row each, which on a System
-/// 80 is players one and two above three and four; more get a player
-/// apiece, in the machine's own layout (`Machine::score_groups`). Each
-/// window's picture is drawn at the window's own shape, so a six-digit
-/// score fills a wide window with digits the size the window allows rather
-/// than a stretched copy of the head's panel. See `vpw_table::backdrop`.
-fn draw_windows(table: &Game, renderer: &mut TableRenderer, segments: &[u16]) {
-    // The backdrop's windows, sized from where each lands on the screen.
-    let (sw, sh) = renderer.size();
-    let on_backdrop: Vec<Option<(u32, u32)>> = renderer
-        .score_window_rects()
-        .into_iter()
-        .map(|r| {
-            r.map(|rect| {
-                let aspect = (rect[2] * sw as f32) / (rect[3] * sh as f32).max(1.0);
-                (((96.0 * aspect).round() as u32).clamp(128, 1024), 96)
-            })
-        })
-        .collect();
-    for (i, raster) in window_rasters(table, segments, &on_backdrop) {
-        renderer.set_score_window(i, &raster);
-    }
-    // And the head's, at the sizes the scene fixed for them.
-    let on_head: Vec<Option<(u32, u32)>> = renderer
-        .head_windows()
-        .iter()
-        .map(|hw| Some(hw.size))
-        .collect();
-    for (i, raster) in window_rasters(table, segments, &on_head) {
-        renderer.set_head_window(i, &raster);
-    }
-}
-
-/// Shares the machine's segments out over a set of windows, drawing each
-/// window's share at the size asked for. `None` is a window that is not
-/// there — a player whose corner the picture has no window in.
-fn window_rasters(
-    table: &Game,
-    segments: &[u16],
-    sizes: &[Option<(u32, u32)>],
-) -> Vec<(usize, vpw_render::segments::Raster)> {
-    use vpw_render::segments::{Glyph, Row, Style};
-    let row = |segs: &[u16], alphanumeric: bool, size: (u32, u32)| {
-        vpw_render::segments::draw(
-            &[Row {
-                segments: segs,
-                glyph: if alphanumeric {
-                    Glyph::Alphanumeric
-                } else {
-                    Glyph::Numeric
-                },
-            }],
-            size,
-            Style {
-                columns: segs.len().max(1),
-                blank_strokes: false,
-                ..Default::default()
-            },
-        )
-    };
-    let whole = |size: (u32, u32)| segment_raster(segments, size);
-    let mut out = Vec::new();
-    match sizes.len() {
-        0 => {}
-        1 => {
-            if let Some(size) = sizes[0] {
-                out.push((0, whole(size)));
-            }
-        }
-        2 => {
-            let split = segments.len() / 2;
-            if let Some(size) = sizes[0] {
-                out.push((0, row(&segments[..split], true, size)));
-            }
-            if let Some(size) = sizes[1] {
-                out.push((1, row(&segments[split..], false, size)));
-            }
-        }
-        _ => {
-            let groups = table.machine().score_groups();
-            if groups.is_empty() {
-                // A machine with one panel and a picture with several
-                // windows: the panel in the first, and the rest stay paint.
-                if let Some(size) = sizes[0] {
-                    out.push((0, whole(size)));
-                }
-                return out;
-            }
-            for (i, g) in groups.iter().enumerate().take(sizes.len()) {
-                let Some(size) = sizes[i] else { continue };
-                let digits = g.digits.start.min(segments.len())..g.digits.end.min(segments.len());
-                out.push((i, row(&segments[digits], g.alphanumeric, size)));
-            }
-        }
-    }
-    out
-}
-
-/// Copies the state of the physics into the renderer's matrices.
-///
-/// Once per frame and not once per physics step: at 1000 Hz against 60 frames
-/// per second, writing them every step would be sixteen uploads nobody ever
-/// sees.
-fn sync(table: &mut Game, renderer: &mut TableRenderer, dt_ms: f32) {
-    renderer.set_table_lighting(table.lighting_settings());
-    let queue = renderer.queue().clone();
-
-    // The lamps first, and on their own borrow. This is what a table's lights
-    // actually are: the file has them nearly all off, because they are the
-    // *game's* lamps and the game turns them on — so a port that does not push
-    // the script's state every frame draws a playfield that is permanently
-    // dark, however well everything else works.
-    {
-        let lights = renderer.lights_mut();
-        for i in 0..lights.names.len() {
-            if let Some(item) = table.items().get(&lights.names[i])
-                && let Some(lamp) = item.lamp()
-            {
-                lights.sync_lamp(i, &lamp);
-            } else {
-                lights.animate(i, 1.0, 1.0, dt_ms);
-            }
-        }
-    }
-
-    // Missing links leave the authored layer at full strength. Resolve hidden
-    // bulbs too, since the table may replace the bulb with baked artwork.
-    let lightmap_scale = |name: Option<&str>| {
-        name.and_then(|name| table.items().get(name))
-            .and_then(|item| item.lightmap_scale())
-            .unwrap_or(1.0)
-    };
-    {
-        let (flashers, device, queue) = renderer.flashers_mut();
-        for i in 0..flashers.names.len() {
-            let Some(item) = table.items().get(&flashers.names[i]) else {
-                continue;
-            };
-            let light_scale = lightmap_scale(flashers.light_map(i));
-            flashers.set_state(device, queue, i, &item.flasher_state(), light_scale);
-        }
-    }
-
-    for index in 0..table.parts().len() {
-        if let Some(image) = table.part_image_override(index) {
-            renderer.set_part_image(index, &image);
-        }
-    }
-    let shadows = renderer.graphics().shadows;
-    let show_room = renderer.view() == View::Cabinet;
-    let Some(dynamic) = renderer.dynamic_mut() else {
-        return;
-    };
-
-    for i in 0..table.parts().len() {
-        if let Some(appearance) = table.part_appearance(i) {
-            dynamic.set_part_tint(&queue, i, appearance.tint);
-            dynamic.set_part_appearance(&queue, i, appearance.opacity, appearance.lighting);
-        }
-        // Through the table rather than off the part: a primitive is placed by
-        // the script, and only the table knows what the script has written.
-        dynamic.set_part_transform(&queue, i, table.part_transform(i));
-        dynamic.set_part_visible(
-            i,
-            table.part_visible(i) && (show_room || !table.parts()[i].mesh.scenery),
-        );
-    }
-
-    let engine = table.engine.borrow();
-    for slot in 0..vpw_render::MAX_BALLS {
-        let m = engine
-            .balls
-            .get(slot)
-            .filter(|b| table.ball_visible(b.id))
-            .map(|b| vpw_table::ball::transform(b.pos, b.radius, b.orientation, b.locked));
-        dynamic.set_ball_pose(&queue, slot, m, shadows);
-    }
-}
-
 /// What the HUD reads out of a running table.
 fn hud_of(table: &Game) -> Hud {
     let engine = table.engine.borrow();
@@ -1076,38 +668,11 @@ fn display_pixels(player: &mut Player, width: u32, height: u32, refresh: bool) -
     if let Some(score) = &mut player.scripted_score {
         return score.pixels(width, height, refresh);
     }
-    let Some(table) = player.table.as_ref() else {
-        return Vec::new();
-    };
-    // A machine says its score one of two ways, and the floating panel
-    // deserves both: a row of segments, or a panel of dots. The dots are
-    // digested rather than kept — four thousand bytes against a frame
-    // time — and either way an unchanged display costs nothing to ask.
-    //
-    // Force a refresh when mounting a new score surface.
-    let (dots, dw, dh) = table.machine().dmd();
-    if !dots.is_empty() {
-        let digest: Vec<u16> = dots
-            .chunks(64)
-            .map(|c| c.iter().map(|&d| u16::from(d)).sum())
-            .collect();
-        let asked = (digest, width, height);
-        if !refresh && player.display_sent.as_ref() == Some(&asked) {
-            return Vec::new();
-        }
-        player.display_sent = Some(asked);
-        return dot_raster(&dots, dw, dh, (width, height)).rgba;
-    }
-    let segments = table.machine().segments();
-    if segments.is_empty() {
-        return Vec::new();
-    }
-    let asked = (segments.clone(), width, height);
-    if !refresh && player.display_sent.as_ref() == Some(&asked) {
-        return Vec::new();
-    }
-    player.display_sent = Some(asked);
-    segment_raster(&segments, (width, height)).rgba
+    player
+        .table
+        .as_ref()
+        .and_then(|table| player.score_panel.redraw(table, (width, height), refresh))
+        .unwrap_or_default()
 }
 
 /// Where the machine's head lands on screen, as `[left, top, width, height]` in
@@ -1730,7 +1295,7 @@ pub fn loop_stats() -> Option<LoopStats> {
                 // As `f64` because JS has no `u64`, and `wasm-bindgen` would
                 // hand it over as a `BigInt`, which the UI then cannot format.
                 handler_calls: hud.map_or(0.0, |h| h.handlers as f64),
-                quality_tier: player.scale_tier,
+                quality_tier: player.governor.tier(),
                 rom_running: player
                     .table
                     .as_ref()
@@ -2048,18 +1613,12 @@ fn install_and_run(renderer: TableRenderer, surface: Surface) {
         scripted_score: None,
         flex_score: None,
         backglass: None,
-        display_sent: None,
+        score_panel: ScorePanel::default(),
         last_ms: clock_ms(),
         finished_ms: clock_ms(),
         elapsed_ticks: 0,
         full_size: (0, 0),
-        scale_tier: 0,
-        calm: 0,
-        judging: None,
-        frozen: 0,
-        climbed_ago: u32::MAX,
-        climb_lockout: 0,
-        adaptive: true,
+        governor: QualityGovernor::default(),
         paused: false,
         interface: Default::default(),
         benchmark: Default::default(),
@@ -2163,80 +1722,21 @@ pub fn camera_orbit(_dx: f32, _dy: f32) {
 /// [`apply_gi_bake`] takes: the layers as one buffer of half floats, and each
 /// group's lamp names, which is how a bake finds its lamps again in a scene
 /// it has never met.
-/// Boots the game headless and asks the machine which lamps switch together.
-///
-/// `observe_seconds` of table time, after a warm-up long enough for attract
-/// to get going. Needs the script libraries and — for a table with one — the
-/// ROM to already be in this instance's registries, exactly as `loadTable`
-/// does. Empty when the game will not run, which is the caller's cue to fall
-/// back to guessing from names and colours.
-fn observe_groups(
-    vpx: &vpin::vpx::VPX,
-    roms: PageRoms,
-    scene: &vpw_table::geometry::Scene,
-    candidates: &[String],
-    observe_seconds: f32,
-) -> Vec<Vec<String>> {
-    if observe_seconds <= 0.0 || candidates.is_empty() {
-        return Vec::new();
-    }
-    let resources = Resources::new(Rc::new(PageLibraries))
-        .with_roms(Rc::new(roms))
-        .with_clock(Rc::new(PageClock));
-    let Ok(mut game) = Game::load_headless(vpx, scene, resources) else {
-        return Vec::new();
-    };
-    if game.start().is_err() {
-        return Vec::new();
-    }
-    // Attract needs a moment to begin saying anything.
-    const WARMUP_S: f32 = 10.0;
-    for _ in 0..(WARMUP_S * 1000.0) as u32 {
-        game.step();
-    }
-    game.game_sync();
-    vpw_game::grouping::observe_lamp_groups(&mut game, candidates, observe_seconds)
-}
-
 #[wasm_bindgen(js_name = bakeGi)]
 pub fn bake_gi(bytes: Vec<u8>, observe_seconds: f32) -> Result<JsValue, JsValue> {
     trace_load_memory("bake-input");
     let mut parsed = vpw_table::ParsedTable::from_bytes(&bytes)
         .map_err(|e| JsValue::from_str(&format!("could not read the table: {e}")))?;
     drop(bytes);
-    let roms = PageRoms(parsed.embedded_rom.take());
-    let (vpx, mut scene, _) = parsed.into_player_scene();
-    // Ray tracing uses the image names and alpha flags only.
-    for image in &mut scene.images {
-        image.encoded = None;
-        image.rgba = None;
-    }
-    trace_load_memory("bake-geometry");
-
-    // The machine's own answer first: run it and watch what switches
-    // together. Names and colours only when there is nothing to watch —
-    // no ROM handed over, or a game that will not start.
-    let candidates = vpw_render::bake::field_scale_candidates(&scene);
-    let observed = observe_groups(&vpx, roms, &scene, &candidates, observe_seconds);
-    drop(vpx);
-    trace_load_memory("bake-observe");
-    let groups = if observed.is_empty() {
-        log::trace!("bake: grouping by names and colours (no machine to watch)");
-        vpw_render::bake::gi_groups(&scene)
-    } else {
-        log::trace!(
-            "bake: the machine grouped {} lamps into {} groups",
-            observed.iter().map(Vec::len).sum::<usize>(),
-            observed.len()
-        );
-        vpw_render::bake::gi_groups_from_names(&scene, &observed)
-    };
+    let resources = Resources::new(Rc::new(PageLibraries))
+        .with_roms(Rc::new(PageRoms(parsed.embedded_rom.take())))
+        .with_clock(Rc::new(PageClock));
+    let traced = vpw_presentation::bake::trace(parsed, resources, observe_seconds);
     let out = js_sys::Object::new();
-    if groups.is_empty() {
+    let Some(vpw_presentation::bake::TracedLight { maps: bake, groups }) = traced else {
         js_sys::Reflect::set(&out, &"layers".into(), &JsValue::from_f64(0.0))?;
         return Ok(out.into());
-    }
-    let bake = vpw_render::bake::bake_gi_set(&scene, &groups, vpw_render::bake::INDIRECT_SAMPLES);
+    };
 
     let mut data: Vec<u8> = Vec::new();
     for layer in &bake.layers {
@@ -2247,7 +1747,7 @@ pub fn bake_gi(bytes: Vec<u8>, observe_seconds: f32) -> Result<JsValue, JsValue>
     let names = js_sys::Array::new();
     for group in &groups {
         let list = js_sys::Array::new();
-        for name in &group.names {
+        for name in group {
             list.push(&JsValue::from_str(name));
         }
         names.push(&list);
@@ -2398,7 +1898,7 @@ pub fn stop_table() {
         player.backglass = None;
         player.renderer.unload();
         player.display_segments.clear();
-        player.display_sent = None;
+        player.score_panel = ScorePanel::default();
         player.paused = true;
     });
 }
@@ -2421,12 +1921,9 @@ pub fn set_performance_monitor(enabled: bool) {
 #[wasm_bindgen(js_name = setAdaptive)]
 pub fn set_adaptive(on: bool) {
     with_player(|player| {
-        player.adaptive = on;
-        if !on && player.scale_tier != 0 {
-            player.scale_tier = 0;
-            player.calm = 0;
-            player.judging = None;
-            player.apply_scale();
+        player.governor.adaptive = on;
+        if !on {
+            player.governor.return_to_full(&mut player.renderer);
         }
     });
 }
@@ -2444,11 +1941,8 @@ pub fn set_flat(on: bool) {
         // was on when the mode arrived, the flat frame is cheap enough for
         // the top one, and a bake taken at 55% resolution stays soft for
         // ever after.
-        if on && player.scale_tier != 0 {
-            player.scale_tier = 0;
-            player.calm = 0;
-            player.judging = None;
-            player.apply_scale();
+        if on {
+            player.governor.return_to_full(&mut player.renderer);
         }
     });
 }

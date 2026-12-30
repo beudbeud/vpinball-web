@@ -169,6 +169,12 @@ pub struct Model {
     pub score_window: Option<[f32; 4]>,
     /// Normalized DMD opening in the composed PuP backglass and optional topper.
     pub pup_score_window: Option<[f32; 4]>,
+    /// Where the backglass leaves room for the score, as `[left, top, width,
+    /// height]` fractions of it. The score goes under the artwork without it.
+    pub backglass_display: Option<[f32; 4]>,
+    /// The score and the backglass are in a window of their own, so this one
+    /// leaves both out.
+    pub score_elsewhere: bool,
     pub notice: String,
     pub monitor: crate::telemetry::MonitorMode,
     pub benchmark_requested: bool,

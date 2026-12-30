@@ -40,6 +40,7 @@ pub mod grouping;
 pub mod items;
 mod light_sequence;
 pub mod pin_display;
+pub mod script_display;
 pub mod sound;
 mod table_lighting;
 mod table_music;
@@ -140,6 +141,10 @@ pub struct Resources {
     pub roms: Rc<dyn RomSource>,
     /// The time of day, for the one thing that wants it. See [`Clock`].
     pub clock: Rc<dyn Clock>,
+    /// Whether an expensive sound board may run on a thread of its own. Its
+    /// sound then comes some twenty milliseconds later, and nothing else
+    /// changes.
+    pub sound_thread: bool,
 }
 
 /// Where the time of day comes from.
@@ -202,6 +207,7 @@ impl Default for Resources {
             backglass: None,
             roms: Rc::new(NoRoms),
             clock: Rc::new(SystemClock),
+            sound_thread: false,
         }
     }
 }
@@ -217,6 +223,11 @@ impl Resources {
 
     pub fn with_roms(mut self, roms: Rc<dyn RomSource>) -> Self {
         self.roms = roms;
+        self
+    }
+
+    pub fn with_sound_thread(mut self) -> Self {
+        self.sound_thread = true;
         self
     }
 
@@ -295,6 +306,10 @@ pub struct Game {
     pub engine: Rc<RefCell<Engine>>,
     pub controls: Controls,
     parts: Vec<AnimatedPart>,
+    /// The item each moving part is drawn for. The host asks about every part
+    /// on every frame, and looking them up by name is most of the answer.
+    part_items: Vec<Option<Rc<items::Item>>>,
+    script_display: Option<script_display::ScriptDisplay>,
     script: Interpreter,
     state: Rc<GameState>,
     ball_radius: f32,
@@ -432,7 +447,11 @@ impl Game {
         scene: &mut Scene,
         resources: Resources,
     ) -> Result<Self, VbError> {
-        let game = Self::load_headless(vpx, scene, resources)?;
+        let mut game = Self::load_headless(vpx, scene, resources)?;
+        game.script_display = scene
+            .display_panel
+            .take()
+            .map(|panel| script_display::ScriptDisplay::new(panel, &game.state.items));
         scene.remove(&vpw_table::animation::names(&game.parts));
         game.apply_visibility_changes(scene);
         Ok(game)
@@ -497,7 +516,7 @@ impl Game {
                 item.set_flasher_blend(flasher.state.blend_mode);
             }
         }
-        let machine = Rc::new(Machine::new());
+        let machine = Rc::new(Machine::with_sound_thread(resources.sound_thread));
         let script = g.code.string.to_ascii_lowercase();
         let auxiliary = script.contains("loadvpmalt");
         let controller = (!auxiliary
@@ -561,8 +580,13 @@ impl Game {
             animated: None,
             engine,
             controls,
+            part_items: parts
+                .iter()
+                .map(|part| state.items.get(&part.mesh.name))
+                .collect(),
             parts,
             script,
+            script_display: None,
             state,
 
             ball_radius: DEFAULT_BALL_SIZE,
@@ -763,13 +787,17 @@ impl Game {
     /// is what stops the built-in bat from poking out from under the one you
     /// are meant to see.
     pub fn part_visible(&self, i: usize) -> bool {
-        let Some(part) = self.parts.get(i) else {
-            return false;
-        };
-        match self.state.items.get(&part.mesh.name) {
-            Some(item) => item.visible(),
-            None => true,
-        }
+        self.part_items
+            .get(i)
+            .is_some_and(|item| item.as_ref().is_none_or(|item| item.visible()))
+    }
+
+    /// The score display the script draws for itself, on a table without a
+    /// machine to say the score.
+    pub fn script_display(&self) -> Option<&script_display::ScriptDisplay> {
+        self.script_display
+            .as_ref()
+            .filter(|_| !self.state.machine.is_running())
     }
 
     pub fn pin_display(&self) -> &pin_display::PinDisplay {

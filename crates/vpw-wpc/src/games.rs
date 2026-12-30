@@ -144,7 +144,7 @@ impl Game {
         let mut machine = Box::new(crate::Wpc::new());
         machine.load_rom(image).map_err(|e| e.to_string())?;
         machine.bus.asic.configure(self);
-        machine.bus.asic.dcs = sound;
+        machine.bus.asic.dcs = sound.map(crate::dcs::SoundBoard::InStep);
         machine.bus.asic.wpcs = wpcs;
         machine.bus.fast_flip_address = self.fast_flip_address();
         if let Some(saved) = saved {

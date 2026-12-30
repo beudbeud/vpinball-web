@@ -24,7 +24,9 @@ fn wpc_cold_boot_drives_the_dac() {
         let mut machine = Wpc::new();
         machine.load_rom(&image).unwrap();
         machine.bus.asic.configure(&game);
-        machine.bus.asic.dcs = Dcs::from_images(set, images).unwrap();
+        machine.bus.asic.dcs = Dcs::from_images(set, images)
+            .unwrap()
+            .map(crate::dcs::SoundBoard::InStep);
         machine.bus.nvram_mut().fill(255);
         machine.reset();
         let mut first = None;

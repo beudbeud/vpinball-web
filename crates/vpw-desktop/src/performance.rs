@@ -1,0 +1,86 @@
+//! Which picture quality a computer starts with.
+
+use std::str::FromStr;
+
+use vpw_ui::graphics::Graphics;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Standard,
+    /// Gives up every optional pass. The GPU of a Raspberry Pi is short of
+    /// both fill rate and memory bandwidth.
+    RaspberryPi,
+}
+
+impl Profile {
+    /// The profile made for this computer.
+    pub fn detect() -> Self {
+        let model = std::fs::read_to_string("/proc/device-tree/model").unwrap_or_default();
+        Self::for_model(&model)
+    }
+
+    fn for_model(model: &str) -> Self {
+        if model.starts_with("Raspberry Pi") {
+            Self::RaspberryPi
+        } else {
+            Self::Standard
+        }
+    }
+
+    /// The same choices as the Raspberry Pi profile of Recalbox makes for
+    /// Visual Pinball: three quarters of the resolution, no ambient occlusion,
+    /// no live reflections and no bloom. Traced light and shadows cost a pass
+    /// as well.
+    pub fn graphics(self) -> Graphics {
+        match self {
+            Self::Standard => Graphics::HIGH,
+            Self::RaspberryPi => Graphics {
+                resolution: 75,
+                ..Graphics::LOW
+            },
+        }
+    }
+
+    pub fn multisampling(self) -> bool {
+        self == Self::Standard
+    }
+
+    /// Its GPU shares a small and slow memory with everything else.
+    pub fn compressed_pictures(self) -> bool {
+        self == Self::RaspberryPi
+    }
+
+    /// Shows a late frame at once rather than at the next refresh, which would
+    /// halve the frame rate.
+    pub fn adaptive_sync(self) -> bool {
+        self == Self::RaspberryPi
+    }
+}
+
+impl FromStr for Profile {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, String> {
+        match name {
+            "auto" => Ok(Self::detect()),
+            "standard" => Ok(Self::Standard),
+            "raspberry-pi" => Ok(Self::RaspberryPi),
+            _ => Err(format!("unknown profile '{name}'")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_raspberry_pi_is_recognised_by_its_model() {
+        let pi = Profile::for_model("Raspberry Pi 5 Model B Rev 1.0\0");
+        assert_eq!(pi, Profile::RaspberryPi);
+        assert_eq!(Profile::for_model(""), Profile::Standard);
+        assert!(!pi.multisampling() && pi.compressed_pictures() && !pi.graphics().bloom);
+        assert_eq!("raspberry-pi".parse(), Ok(pi));
+        assert!("fast".parse::<Profile>().is_err());
+    }
+}

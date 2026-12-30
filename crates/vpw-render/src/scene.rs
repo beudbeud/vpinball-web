@@ -243,6 +243,9 @@ pub struct Batch {
     pub scenery: bool,
     /// The authored room supplies its own cabinet in this view.
     pub(crate) hide_in_room: bool,
+    /// Left out in every view. See
+    /// [`crate::table_renderer::TableRenderer::show_machine_display`].
+    pub(crate) hidden: bool,
     /// Whether the batch draws with back faces culled.
     ///
     /// The original's scene default is `CULL_CCW` (`Renderer.cpp:927`) and a
@@ -251,11 +254,15 @@ pub struct Batch {
     /// inside *is* their far side. Primitives are most of a modern table's
     /// triangles, so this is also most of a modern table's overdraw.
     pub culled: bool,
+    /// Whether its picture has holes the shader cuts out, so that covering a
+    /// pixel does not mean filling it.
+    pub(crate) cut_out: bool,
 }
 
 impl Batch {
     pub(crate) fn visible_in(&self, head: bool, room: bool) -> bool {
-        (head || !self.backbox)
+        !self.hidden
+            && (head || !self.backbox)
             && if room {
                 !self.hide_in_room
             } else {
@@ -559,7 +566,12 @@ impl GpuScene {
                 backbox: key.backbox,
                 scenery: key.scenery,
                 hide_in_room: false,
+                hidden: false,
                 culled: key.culled,
+                cut_out: slot.textured
+                    && scene
+                        .image(&key.image)
+                        .is_some_and(|image| image.has_alpha && image.alpha_test >= 0.0),
             });
         }
 

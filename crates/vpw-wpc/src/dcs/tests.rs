@@ -1,4 +1,5 @@
 mod cold_boot;
+mod host;
 use super::*;
 use std::io::Read;
 fn local_images(set: &str) -> Option<Vec<(String, Vec<u8>)>> {

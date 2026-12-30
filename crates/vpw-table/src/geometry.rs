@@ -621,6 +621,8 @@ pub struct Scene {
     /// game switches them, and a strobe saved off is the one about to fire.
     /// See [`crate::flasher`].
     pub flashers: Vec<crate::flasher::Flasher>,
+    /// Those of them that are the table's own score display.
+    pub display_panel: Option<crate::display_panel::DisplayPanel>,
     /// What the table asks the physics for. See [`TablePhysics`].
     pub physics: TablePhysics,
 }
@@ -904,7 +906,7 @@ pub fn extract(vpx: &VPX) -> Scene {
 pub(crate) fn extract_with_gate_depths(
     vpx: &VPX,
     gate_depths: std::collections::BTreeMap<usize, f32>,
-    artwork: crate::launcher::artwork::Artwork,
+    mut artwork: crate::launcher::artwork::Artwork,
     source_images: impl Iterator<Item = vpin::vpx::image::ImageData>,
 ) -> Scene {
     let g = &vpx.gamedata;
@@ -1022,13 +1024,17 @@ pub(crate) fn extract_with_gate_depths(
     } else {
         String::new()
     };
+    let (supplied_picture, supplied_display) = artwork
+        .supplied_backglass
+        .take()
+        .map_or((None, None), |glass| (Some(glass.picture), glass.display));
     // The glass the head wears, if the table has one, and the head shaped
     // to it. See [`crate::backglass::find`].
     let mut cabinet_panels = artwork.resolve(&images);
     let mut glass = build_head
         .then(|| {
-            cabinet_panels
-                .remove(&crate::launcher::artwork::Surface::Backglass)
+            supplied_picture
+                .or_else(|| cabinet_panels.remove(&crate::launcher::artwork::Surface::Backglass))
                 .map(|picture| {
                     let (w, h) = picture.dimensions();
                     crate::backglass::art_of(picture.into_raw(), w, h)
@@ -1061,7 +1067,9 @@ pub(crate) fn extract_with_gate_depths(
         // question, and the answer is the one that stands you inside it.
         let floor = cabinet_display.unwrap_or(head).bounds().min.z;
         for m in &mut meshes {
-            if m.bounds().is_some_and(|b| b.max.z > floor) {
+            if m.bounds()
+                .is_some_and(|b| b.max.z > floor && !stands_on_playfield(b, playfield, &head))
+            {
                 m.scenery = true;
             }
         }
@@ -1085,14 +1093,18 @@ pub(crate) fn extract_with_gate_depths(
         let far_end = playfield.min.y + (playfield.max.y - playfield.min.y) * 0.02;
         const BACKBOX_LAMP_HEIGHT: f32 = 100.0;
         let windows = glass.as_ref().map_or(&[][..], |a| a.windows.as_slice());
-        let (head, cabinet_display) =
-            if cabinet_display.is_none() && glass.is_some() && !windows.iter().any(Option::is_some)
-            {
-                let (glass, display) = head.with_speaker_panel(playfield);
-                (glass, Some(display))
-            } else {
-                (head, cabinet_display)
-            };
+        let (head, cabinet_display) = if supplied_display.is_some() {
+            // The picture has its own speaker panel, display and all.
+            (head.with_speaker_panel(playfield).0, None)
+        } else if cabinet_display.is_none()
+            && glass.is_some()
+            && !windows.iter().any(Option::is_some)
+        {
+            let (glass, display) = head.with_speaker_panel(playfield);
+            (glass, Some(display))
+        } else {
+            (head, cabinet_display)
+        };
         let glass_bounds = head.bounds();
         flashers.retain(|f| {
             let rear_lamp = f.center.y <= far_end && f.state.height >= BACKBOX_LAMP_HEIGHT;
@@ -1100,7 +1112,14 @@ pub(crate) fn extract_with_gate_depths(
                 && !crate::backglass::cabinet::covers_generated_glass(f, playfield, glass_bounds)
         });
         meshes.push(head.mesh());
-        if let Some(display) = cabinet_display {
+        if let Some(window) = supplied_display {
+            let rect = crate::backdrop::contain(
+                window,
+                head.width / head.height,
+                crate::backbox::DISPLAY_PIXELS.0 as f32 / crate::backbox::DISPLAY_PIXELS.1 as f32,
+            );
+            meshes.push(head.window_mesh(rect, crate::backbox::DISPLAY_IMAGE));
+        } else if let Some(display) = cabinet_display {
             meshes.push(display.window_mesh([0., 0., 1., 1.], crate::backbox::DISPLAY_IMAGE));
         } else if windows.iter().any(Option::is_some) {
             for (i, rect) in windows.iter().enumerate() {
@@ -1207,6 +1226,7 @@ pub(crate) fn extract_with_gate_depths(
             ),
         },
         built_head: build_head,
+        display_panel: crate::display_panel::DisplayPanel::find(&flashers, playfield, &images),
         meshes,
         materials: materials(vpx),
         images,
@@ -1628,6 +1648,24 @@ fn brings_its_own_head(meshes: &[Mesh], playfield: Bounds, head: &crate::backbox
     })
 }
 
+/// Whether a part tall enough to reach the head still belongs to the machine.
+///
+/// A baked table merges everything that never moves into one mesh: Medieval
+/// Madness has its apron, its plastics and its castle in a single part, and
+/// the castle stands a little above the head's underside. What tells it from
+/// a room is that it keeps to the playfield and stops well short of the top.
+fn stands_on_playfield(part: Bounds, playfield: Bounds, head: &crate::backbox::Backbox) -> bool {
+    /// How far a part may hang over the edge, in playfield widths.
+    const OVERHANG: f32 = 0.08;
+    let slack = OVERHANG * (playfield.max.x - playfield.min.x);
+    let head = head.bounds();
+    part.min.x >= playfield.min.x - slack
+        && part.max.x <= playfield.max.x + slack
+        && part.min.y >= playfield.min.y - slack
+        && part.max.y <= playfield.max.y + slack
+        && part.max.z <= (head.min.z + head.max.z) * 0.5
+}
+
 /// The colours of the machine, for the head's artwork.
 ///
 /// The playfield texture first, because it is the one image a table always
@@ -1737,4 +1775,38 @@ fn bmp_to_rgba(bits: &vpin::vpx::image::ImageDataBits, width: u32, height: u32) 
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod scenery_tests {
+    use super::*;
+
+    /// Sizes measured on Medieval Madness (VPW 1.0.1).
+    #[test]
+    fn merged_playfield_parts_are_not_taken_for_a_room() {
+        let bounds = |min: [f32; 3], max: [f32; 3]| Bounds {
+            min: min.into(),
+            max: max.into(),
+        };
+        let field = bounds([0.0; 3], [952.9, 2164.7, 0.0]);
+        let head = crate::backbox::Backbox::for_playfield(field);
+        let stands = |part| stands_on_playfield(part, field, &head);
+        // Apron, plastics and castle in one part, then one castle tower.
+        assert!(stands(bounds(
+            [-2.5, -46.8, -159.5],
+            [952.0, 2170.8, 415.5]
+        )));
+        assert!(stands(bounds([318.0, 163.6, 79.5], [421.9, 267.5, 353.7])));
+        // The cabinet around the playfield, a wall of the room, and a box
+        // over the whole playfield that reaches the top of the head.
+        assert!(!stands(bounds(
+            [-30.5, -174.4, -746.9],
+            [982.4, 2304.1, 397.8]
+        )));
+        assert!(!stands(bounds(
+            [962.8, -2191.3, -1990.7],
+            [13281.6, 13537.2, 10014.9]
+        )));
+        assert!(!stands(bounds([0.0, 0.0, 0.0], [952.0, 2164.0, 1200.0])));
+    }
 }

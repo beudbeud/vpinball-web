@@ -16,6 +16,7 @@ log = "0.4.33"
 vpw-math = { version = "0.1.0", path = "../vpw-math" }
 vpw-physics = { version = "0.1.0", path = "../vpw-physics" }
 vpw-game = { version = "0.1.0", path = "../vpw-game" }
+vpw-presentation = { version = "0.1.0", path = "../vpw-presentation" }
 vpw-render = { version = "0.1.0", path = "../vpw-render" }
 vpin = "0.27.0"
 vpw-table = { version = "0.1.0", path = "../vpw-table" }

@@ -93,7 +93,7 @@ const REGISTERS: usize = 0x50;
 pub const SWITCH_COLUMNS: usize = 8;
 
 pub struct Asic {
-    pub dcs: Option<Box<crate::dcs::Dcs>>,
+    pub dcs: Option<crate::dcs::SoundBoard>,
     pub wpcs: Option<Box<crate::wpcs::Wpcs>>,
     wpc95: bool,
     controller: Option<crate::switch_controller::SwitchController>,
@@ -239,7 +239,7 @@ impl Asic {
             r::DIPSWITCH => self.dip_switches,
             // WPCS without an audio CPU (PinMAME wmssnd.c, wpcsoff_*).
             // The reply latch and the command latch are independent.
-            r::SND_CTRL if let Some(board) = &self.dcs => board.status(),
+            r::SND_CTRL if let Some(board) = &mut self.dcs => board.status(),
             r::SND_DATA if let Some(board) = &mut self.dcs => board.read_reply(),
             r::SND_CTRL if let Some(board) = &self.wpcs => board.status(),
             r::SND_DATA if let Some(board) = &mut self.wpcs => board.read_reply(),

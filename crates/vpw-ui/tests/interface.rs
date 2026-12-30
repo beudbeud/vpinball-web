@@ -488,6 +488,68 @@ fn both_playfield_views_keep_the_floating_backglass_and_score_in_the_selected_gu
 }
 
 #[test]
+fn the_score_goes_in_the_window_the_backglass_artwork_leaves_for_it() {
+    let mut ui = start();
+    ui.state.model.settings["camera"] = json!("perspective");
+    ui.state.model.backglass_aspect = Some(1.2);
+    ui.state.model.backglass_display = Some([0.25, 0.8, 0.5, 0.1]);
+    // Touch controls would push the artwork up.
+    ui.state.model.touch = false;
+    send(&mut ui, "game", Value::Null);
+    ui.state.model.stats = json!({"playfield":[0.3,0.,0.4,1.]});
+    send(&mut ui, "resize", json!({"width":1200,"height":640}));
+    let page = ui.page.as_ref().unwrap();
+    let mut artwork = page.frame.images.iter();
+    let art = artwork
+        .find(|i| i.key == vpw_ui::interface::BACKGLASS_IMAGE)
+        .unwrap()
+        .bounds;
+    let [x, y, w, h] = page.score.unwrap();
+    let left = art.origin.x + 0.25 * art.size.x;
+    let top = art.origin.y + 0.8 * art.size.y;
+    assert!((w / h - 4.).abs() < 0.001);
+    assert!(x >= left - 0.001 && x + w <= left + 0.5 * art.size.x + 0.001);
+    assert!(y >= top - 0.001 && y + h <= top + 0.1 * art.size.y + 0.001);
+    let middle = art.origin.y + art.size.y * 0.5;
+    assert!(
+        (middle - 320.).abs() < 0.001,
+        "the artwork is centred alone"
+    );
+}
+
+#[test]
+fn a_cabinet_shows_nothing_but_the_table() {
+    let mut ui = start();
+    ui.state.model.settings["camera"] = json!("cabinet");
+    ui.state.model.score_elsewhere = true;
+    send(&mut ui, "game", Value::Null);
+    send(&mut ui, "resize", json!({"width":1080,"height":1920}));
+    let page = ui.page.as_ref().unwrap();
+    assert!(page.score.is_none());
+    assert!(page.nodes.iter().all(|node| node.id != "pause"));
+    assert_eq!(page.frame.scene, [0., 1.]);
+}
+
+#[test]
+fn a_score_in_another_window_is_left_out_of_this_one() {
+    for camera in ["front", "perspective", "overhead"] {
+        for (width, height) in [(1200, 640), (480, 900)] {
+            let mut ui = start();
+            ui.state.model.settings["camera"] = json!(camera);
+            ui.state.model.backglass_aspect = Some(1.2);
+            ui.state.model.score_elsewhere = true;
+            send(&mut ui, "game", Value::Null);
+            ui.state.model.stats = json!({"playfield":[0.3,0.,0.4,1.]});
+            send(&mut ui, "resize", json!({"width":width,"height":height}));
+            let page = ui.page.as_ref().unwrap();
+            assert!(page.score.is_none());
+            assert!(page.frame.images.is_empty());
+            assert_eq!(page.frame.scene, [0., 1.]);
+        }
+    }
+}
+
+#[test]
 fn landscape_score_clears_the_flipper_and_plunger_on_touch_screens() {
     for camera in ["perspective", "overhead"] {
         for (side, control) in [("left", "KeyZ"), ("right", "plunger")] {

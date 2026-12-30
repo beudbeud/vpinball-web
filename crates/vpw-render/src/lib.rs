@@ -20,6 +20,7 @@ pub mod overlay;
 pub mod pass;
 pub mod pipeline;
 pub mod post;
+pub mod prepared;
 pub mod preview;
 mod reflection;
 mod shader_variants;
@@ -36,6 +37,9 @@ pub mod ui;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod offscreen;
+mod turned;
+
+pub use turned::turned_size;
 
 pub use camera::Camera;
 pub use dynamic::{DynamicParts, MAX_BALLS};
@@ -48,6 +52,42 @@ pub use scene::{Batch, GpuScene, GpuVertex, SceneStats};
 pub use table_renderer::TableRenderer;
 
 /// Graphics context: device, queue and surface, already configured.
+/// What a host asks of the device, for computers that are short of something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceOptions {
+    /// Bounds the side of every texture, the surface included.
+    pub texture_cap: Option<u32>,
+    /// Smooths edges with several samples per pixel, where the device can.
+    pub multisampling: bool,
+    /// Shows a late frame at once instead of waiting for the next refresh,
+    /// where the display allows it.
+    pub adaptive_sync: bool,
+    /// Clockwise quarter turns, for a screen that stands on its side. Sizes
+    /// are then those of the upright picture.
+    pub quarter_turns: u32,
+    /// See [`TablePipeline::depth_first`].
+    pub depth_first: bool,
+    /// Asks for the right to read compressed pictures, where the device can.
+    pub compressed_pictures: bool,
+    /// Reserves GPU memory in smaller pieces, of which less stays unused. Only
+    /// native devices reserve any themselves.
+    pub small_memory_blocks: bool,
+}
+
+impl Default for DeviceOptions {
+    fn default() -> Self {
+        Self {
+            texture_cap: None,
+            multisampling: true,
+            adaptive_sync: false,
+            quarter_turns: 0,
+            depth_first: false,
+            compressed_pictures: false,
+            small_memory_blocks: false,
+        }
+    }
+}
+
 pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -64,6 +104,10 @@ pub struct GpuContext {
     /// can ever draw to is the one it was born with.
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
+    multisampling: bool,
+    turned: Option<turned::TurnedOutput>,
+    /// How long the last [`Self::acquire`] took.
+    pub(crate) display_wait: std::time::Duration,
 }
 
 #[derive(Debug)]
@@ -133,6 +177,7 @@ impl GpuContext {
         target: impl Into<wgpu::SurfaceTarget<'static>>,
         width: u32,
         height: u32,
+        options: DeviceOptions,
     ) -> Result<Self, GpuInitError> {
         // Chromium can expose navigator.gpu but return a null adapter. Probe
         // before binding the canvas to a context on either thread.
@@ -146,10 +191,13 @@ impl GpuContext {
             .create_surface(target)
             .map_err(|e| GpuInitError::Surface(e.to_string()))?;
 
-        // Request timestamps only where advertised. If the browser rejects
-        // the optional feature, retry with a fresh adapter (WebGPU adapters
+        // Request optional features only where advertised. If the browser rejects
+        // one, retry with a fresh adapter (WebGPU adapters
         // can only grant one device).
         let mut optional = wgpu::Features::TIMESTAMP_QUERY;
+        if options.compressed_pictures {
+            optional |= prepared::BlockFormats::features();
+        }
         let (adapter, device, queue) = loop {
             let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
@@ -163,22 +211,30 @@ impl GpuContext {
             let info = adapter.get_info();
             log::trace!("adapter: {} ({:?})", info.name, info.backend);
             let required_features = adapter.features() & optional;
+            let mut required_limits = texture_upload::device_limits(
+                wgpu::Limits::downlevel_webgl2_defaults(),
+                adapter.limits(),
+            );
+            if let Some(side) = options.texture_cap {
+                texture_upload::cap_texture_side(&mut required_limits, side);
+            }
             let result = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("vpw-device"),
                     required_features,
-                    required_limits: texture_upload::device_limits(
-                        wgpu::Limits::downlevel_webgl2_defaults(),
-                        adapter.limits(),
-                    ),
-                    memory_hints: wgpu::MemoryHints::Performance,
+                    required_limits,
+                    memory_hints: if options.small_memory_blocks {
+                        wgpu::MemoryHints::MemoryUsage
+                    } else {
+                        wgpu::MemoryHints::Performance
+                    },
                     ..Default::default()
                 })
                 .await;
             match result {
                 Ok((device, queue)) => break (adapter, device, queue),
                 Err(e) if !required_features.is_empty() => {
-                    log::warn!("Retrying without GPU timestamps: {e}");
+                    log::warn!("Retrying without optional GPU features: {e}");
                     optional = wgpu::Features::empty();
                 }
                 Err(e) => return Err(GpuInitError::NoDevice(e.to_string())),
@@ -227,13 +283,23 @@ impl GpuContext {
             vec![view_format]
         };
 
+        let quarters = options.quarter_turns % 4;
+        let turned = (quarters != 0)
+            .then(|| turned::TurnedOutput::new(&device, view_format, quarters, (width, height)));
+        let (width, height) = turned_size((width, height), quarters);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: width.max(1),
             height: height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: if options.adaptive_sync
+                && caps.present_modes.contains(&wgpu::PresentMode::FifoRelaxed)
+            {
+                wgpu::PresentMode::FifoRelaxed
+            } else {
+                wgpu::PresentMode::Fifo
+            },
             alpha_mode: caps.alpha_modes[0],
             view_formats,
             desired_maximum_frame_latency: 2,
@@ -248,6 +314,9 @@ impl GpuContext {
             config,
             instance,
             adapter,
+            multisampling: options.multisampling,
+            turned,
+            display_wait: std::time::Duration::ZERO,
         })
     }
 
@@ -317,11 +386,14 @@ impl GpuContext {
         if width == 0 || height == 0 {
             return;
         }
-        if self.config.width == width && self.config.height == height {
+        if self.size() == (width, height) {
             return;
         }
-        self.config.width = width;
-        self.config.height = height;
+        let format = self.format();
+        if let Some(turned) = &mut self.turned {
+            turned.resize(&self.device, format, (width, height));
+        }
+        (self.config.width, self.config.height) = turned_size((width, height), self.quarters());
         self.surface.configure(&self.device, &self.config);
     }
 
@@ -333,11 +405,12 @@ impl GpuContext {
     /// surface is configured.
     #[inline]
     /// How many samples the scene should draw with into `format`: four when
-    /// the device multisamples it, one when it does not. Asked, not assumed —
+    /// the device multisamples it, one when it does not or when the host wants
+    /// none. Asked, not assumed —
     /// that is the whole difference between robust and usually-fine.
     pub fn msaa_samples(&self, format: wgpu::TextureFormat) -> u32 {
         let flags = self.adapter.get_texture_format_features(format).flags;
-        if flags.sample_count_supported(4) {
+        if self.multisampling && flags.sample_count_supported(4) {
             4
         } else {
             1
@@ -350,6 +423,13 @@ impl GpuContext {
 
     /// A view of a frame, in the format [`Self::format`] promises.
     pub fn frame_view(&self, frame: &wgpu::SurfaceTexture) -> wgpu::TextureView {
+        match &self.turned {
+            Some(turned) => turned.view.clone(),
+            None => self.surface_view(frame),
+        }
+    }
+
+    fn surface_view(&self, frame: &wgpu::SurfaceTexture) -> wgpu::TextureView {
         frame.texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.format()),
             ..Default::default()
@@ -358,7 +438,11 @@ impl GpuContext {
 
     #[inline]
     pub fn size(&self) -> (u32, u32) {
-        (self.config.width, self.config.height)
+        turned_size((self.config.width, self.config.height), self.quarters())
+    }
+
+    fn quarters(&self) -> u32 {
+        self.turned.as_ref().map_or(0, |turned| turned.quarters)
     }
 
     /// Takes the texture for the next frame.
@@ -367,6 +451,17 @@ impl GpuContext {
     /// is covered, or the surface took too long) and the caller retries on the
     /// next tick.
     pub fn acquire(&mut self) -> Result<Option<wgpu::SurfaceTexture>, FrameError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = std::time::Instant::now();
+        let frame = self.next_texture();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.display_wait = started.elapsed();
+        }
+        frame
+    }
+
+    fn next_texture(&mut self) -> Result<Option<wgpu::SurfaceTexture>, FrameError> {
         use wgpu::CurrentSurfaceTexture as Cst;
         Ok(Some(match self.surface.get_current_texture() {
             Cst::Success(f) | Cst::Suboptimal(f) => f,
@@ -385,6 +480,11 @@ impl GpuContext {
     }
 
     pub fn present(&self, frame: wgpu::SurfaceTexture) {
+        if let Some(turned) = &self.turned {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            turned.draw(&mut encoder, &self.surface_view(&frame));
+            self.queue.submit(Some(encoder.finish()));
+        }
         self.queue.present(frame);
     }
 

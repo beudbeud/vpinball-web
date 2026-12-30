@@ -90,7 +90,7 @@ fn full_dmd_remains_visible_below_led_windows() {
 }
 
 fn scene_interval(size: Vec2, m: &Model) -> [f32; 2] {
-    if !separate_backglass(m) || side_space(size.x, m).is_some() {
+    if m.score_elsewhere || !separate_backglass(m) || side_space(size.x, m).is_some() {
         return [0., 1.];
     }
     let fraction = (size.x / score_aspect(m) / size.y).min(0.13);
@@ -118,7 +118,9 @@ pub(super) fn live(p: &mut Page, m: &Model) {
     let flipper_y = bottom - key - 13.;
     let plunger_y = flipper_y - 2.1 * key;
     let mut aperture = None;
-    if room.is_none() && separate && dock != "hidden" {
+    if m.score_elsewhere {
+        p.score = None;
+    } else if room.is_none() && separate && dock != "hidden" {
         let height = (width / aspect).min(size.y * 0.13);
 
         p.score = Some([
@@ -141,7 +143,10 @@ pub(super) fn live(p: &mut Page, m: &Model) {
         let mut integrated = false;
         if let Some(aspect) = m.backglass_aspect.filter(|ratio| *ratio > 0.) {
             let use_glass = score_on_glass(m.integrated_score, m.stats["fullDmd"] == true);
-            let window = m.pup_score_window.or(m.score_window);
+            let window = m
+                .pup_score_window
+                .or(m.score_window)
+                .or(m.backglass_display);
             let extra = if window.is_some() || use_glass {
                 0.
             } else {
@@ -164,7 +169,7 @@ pub(super) fn live(p: &mut Page, m: &Model) {
                         width * art_width,
                         fraction * height,
                     ]);
-                    if m.pup_score_window.is_some() {
+                    if m.pup_score_window.or(m.backglass_display).is_some() {
                         aperture = p.score;
                     }
                 }
@@ -197,19 +202,22 @@ pub(super) fn live(p: &mut Page, m: &Model) {
         pause_x = width - pause_x - 48.;
     }
     let pause = Rect::new(pause_x, top + 10., 48., 44.);
-    let state = p.button_state("pause", false);
-    if state == widgets::State::Idle {
-        widgets::plate(&mut p.frame, pause, 7., [12, 12, 35, 225]);
-    } else {
-        widgets::button(&mut p.frame, pause, state);
+    // A cabinet has no pointer to press it with, and shows the table alone.
+    if m.touch || m.settings["camera"] != "cabinet" {
+        let state = p.button_state("pause", false);
+        if state == widgets::State::Idle {
+            widgets::plate(&mut p.frame, pause, 7., [12, 12, 35, 225]);
+        } else {
+            widgets::button(&mut p.frame, pause, state);
+        }
+        p.frame.icon(
+            Icon::Pause,
+            pause.origin + Vec2::new(24., 22. + state.travel()),
+            28.,
+            state.ink(),
+        );
+        p.node("pause", &format!("Pause {}", m.title), "button", pause);
     }
-    p.frame.icon(
-        Icon::Pause,
-        pause.origin + Vec2::new(24., 22. + state.travel()),
-        28.,
-        state.ink(),
-    );
-    p.node("pause", &format!("Pause {}", m.title), "button", pause);
     if m.touch {
         let middle = width / 2.;
         for (id, label, symbol, cx, ink) in [

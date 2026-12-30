@@ -212,16 +212,11 @@ pub fn interface_event(kind: &str, json: &str) -> Result<String, JsValue> {
             let options = vpw_ui::graphics::Graphics::read(&player.interface.state.model.settings);
             if flat_changed
                 || player.renderer.graphics() != options
-                || player.adaptive != options.adaptive
+                || player.governor.adaptive != options.adaptive
             {
                 player.renderer.set_graphics(options);
-                player.adaptive = options.adaptive;
-                player.scale_tier = 0;
-                player.frozen = 0;
-                player.climb_lockout = 0;
-                player.calm = 0;
-                player.judging = None;
-                player.apply_scale();
+                player.governor.adaptive = options.adaptive;
+                player.governor.restart(&mut player.renderer);
                 player.interface.rebuild = true;
             }
         }

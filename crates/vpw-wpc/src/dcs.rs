@@ -1,11 +1,13 @@
 //! Williams DCS (WPC-S) and DCS-95. Board wiring follows PinMAME
 //! src/wpc/wmssnd.c. Firmware and PCM stay local to the loaded machine.
 mod arithmetic;
+mod host;
 mod instructions;
 mod registers;
 mod sport;
 #[cfg(test)]
 mod tests;
+pub use host::SoundBoard;
 use registers::Cpu;
 pub use sport::AudioStats;
 use sport::Transmitter;

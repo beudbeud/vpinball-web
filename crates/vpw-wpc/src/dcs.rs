@@ -44,7 +44,7 @@ impl Dcs {
     ) -> Result<Option<Box<Self>>, String> {
         let (layout, names, small): (_, &[&str], usize) = match set {
             "afm_113b" => (Layout::Wpc95, &["afm_s2.l1", "afm_s3.l1", "afm_s4.l1"], 0),
-            "mm_109b" => (
+            "mm_109b" | "mm_109c" => (
                 Layout::Wpc95,
                 &[
                     "mm_s2.1_0",

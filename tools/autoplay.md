@@ -18,7 +18,7 @@ script-only tables. The default still allows partial startup checks.
 | Board | Sets | Execution |
 | --- | --- | --- |
 | WPC DMD and Fliptronics | `t2_l8`, `taf_l7`, `tz_94h` | Rust, including WASM |
-| WPC-S and WPC-95 | `tom_13`, `afm_113b`, `mm_109b` | Rust, including WASM |
+| WPC-S and WPC-95 | `tom_13`, `afm_113b`, `mm_109b`, `mm_109c` | Rust, including WASM |
 | Stern SAM generation 1 | `twenty4_150` | Rust, including WASM |
 | Stern SPIKE 1 | `gbust_117h` | Rust, native gameplay tested |
 | System 11 | `diner_l4`, `esha_la3`, `f14_l1`, `pb_l5`, `taxi_l4`, `whirl_l3` | Rust, including WASM |
@@ -145,7 +145,7 @@ write silence throughout the attract sequence.
 ## Williams DCS audio
 
 The Rust player runs the ADSP-2105 firmware from the local sound chips for
-`afm_113b`, `mm_109b` (DCS-95), `tom_13` and `tom_14hb` (original DCS). A CPU-only ZIP
+`afm_113b`, `mm_109b`, `mm_109c` (DCS-95), `tom_13` and `tom_14hb` (original DCS). A CPU-only ZIP
 retains the silent startup path. A partial sound set reports the missing chip.
 The original board uses a program-space latch. DCS-95 uses a data-space
 latch and a second ROM bank register. Both feed the mixer at 48 kHz from

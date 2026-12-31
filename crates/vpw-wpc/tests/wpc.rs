@@ -392,7 +392,7 @@ fn simulated_time_advances_at_2_mhz() {
 
 #[test]
 fn later_boards_route_the_matrix_through_the_switch_controller() {
-    for set in ["tom_14hb", "afm_113b", "mm_109b"] {
+    for set in ["tom_14hb", "afm_113b", "mm_109b", "mm_109c"] {
         let game = vpw_wpc::games::find(set).unwrap();
         let mut wpc = Wpc::new();
         wpc.bus.asic.configure(&game);
@@ -474,7 +474,7 @@ fn fliptronics_uses_active_low_switches_and_output_coils() {
 
 #[test]
 fn wpc95_reports_the_firmware_flipper_enable_flag_as_game_on() {
-    for (set, address) in [("afm_113b", 0x80), ("mm_109b", 0x81)] {
+    for (set, address) in [("afm_113b", 0x80), ("mm_109b", 0x81), ("mm_109c", 0x81)] {
         let game = vpw_wpc::games::find(set).unwrap();
         let mut board = game.boot(&vec![0; 0x100000], Some(&[0; 0x3000])).unwrap();
         board.bus.asic.write(r::GILAMPS, 0xe0);

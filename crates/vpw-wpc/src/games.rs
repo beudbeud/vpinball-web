@@ -48,13 +48,8 @@ pub fn find(set: &str) -> Option<Game> {
             inverted_columns: &[(3, 0x7f)],
             serial: Some(b"541 123456 12345 123"),
         },
-        Game {
-            set: "mm_109b",
-            image: "mm_109b.bin",
-            board: Wpc95,
-            inverted_columns: &[(3, 0x7f), (4, 1)],
-            serial: Some(b"559 123456 12345 123"),
-        },
+        medieval_madness("mm_109b", "mm_109b.bin"),
+        medieval_madness("mm_109c", "mm_1_09c.bin"),
     ];
     games
         .into_iter()
@@ -71,12 +66,22 @@ fn theatre_of_magic(set: &'static str, image: &'static str) -> Game {
     }
 }
 
+fn medieval_madness(set: &'static str, image: &'static str) -> Game {
+    Game {
+        set,
+        image,
+        board: Board::Wpc95,
+        inverted_columns: &[(3, 0x7f), (4, 1)],
+        serial: Some(b"559 123456 12345 123"),
+    }
+}
+
 impl Game {
     /// Only compensate revisions measured at factory volume.
     fn dcs_playback_gain(&self) -> Option<f32> {
         match self.set {
             "afm_113b" | "tom_13" => Some(8.0),
-            "mm_109b" => Some(7.0),
+            "mm_109b" | "mm_109c" => Some(7.0),
             _ => None,
         }
     }
@@ -86,7 +91,7 @@ impl Game {
     fn fast_flip_address(&self) -> Option<usize> {
         match self.set {
             "afm_113b" => Some(0x80),
-            "mm_109b" => Some(0x81),
+            "mm_109b" | "mm_109c" => Some(0x81),
             _ => None,
         }
     }
@@ -175,6 +180,8 @@ impl Game {
 
 #[test]
 fn dcs_playback_gain_only_applies_to_measured_revisions() {
+    // The same sound chips as the revision that was measured.
+    assert_eq!(find("mm_109c").unwrap().dcs_playback_gain(), Some(7.0));
     assert_eq!(find("MM_109B").unwrap().dcs_playback_gain(), Some(7.0));
     assert_eq!(find("afm_113b").unwrap().dcs_playback_gain(), Some(8.0));
     assert_eq!(find("tom_13").unwrap().dcs_playback_gain(), Some(8.0));

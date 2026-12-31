@@ -19,6 +19,13 @@ use vpw_math::{Mat4, Vec3};
 /// between two rounds of photographs.
 const PATIENCE: u32 = 15;
 
+/// Pieces that kept still and then change at once, as when a table swaps the
+/// images on its toys for a flash, are photographed in the same frame if they
+/// fill this share of the screen: drawing them costs as much as the photograph.
+const LARGE_SHARE: u64 = 100;
+/// How many frames count as having kept still for that.
+const QUIET: u32 = 3;
+
 /// The most room there is for the pictures of one kind, in screens.
 const MOST_SCREENS: u32 = 8;
 
@@ -31,7 +38,7 @@ pub(crate) const PICTURE_FORMATS: [wgpu::TextureFormat; 2] =
     [crate::post::HDR_FORMAT, wgpu::TextureFormat::Rgb10a2Unorm];
 
 /// Everything a piece looks different after.
-pub(crate) type Looks = (Mat4, u32);
+pub(crate) type Looks = (Mat4, u64);
 
 /// Mirrors `RestingIn` in `resting.wgsl`.
 #[repr(C)]
@@ -54,7 +61,11 @@ struct Sprite {
 struct Piece {
     looks: Option<Looks>,
     still_frames: u32,
+    /// How many of those it takes for its photograph.
+    patience: u32,
     sprite: Option<Sprite>,
+    /// The pictures of how it looked before, while their slots last.
+    earlier: Vec<(Looks, Sprite)>,
     /// Which of the instances shows it.
     instance: u32,
     /// A ball is close enough to darken it, which its picture cannot show.
@@ -62,6 +73,10 @@ struct Piece {
 }
 
 impl Piece {
+    fn is_due(&self) -> bool {
+        self.looks.is_some() && self.still_frames >= self.patience && self.sprite.is_none()
+    }
+
     fn shown_sprite(&self) -> Option<Sprite> {
         self.sprite.filter(|_| !self.shadowed)
     }
@@ -339,36 +354,51 @@ impl Resting {
         }
         self.pieces
             .resize_with(dynamic.table_parts(), Default::default);
+        let area = |index| {
+            let bounds = dynamic.drawn_box(index);
+            Flat::occupied_pixels(camera, std::iter::once(bounds), size)
+        };
+        let large = u64::from(size.0) * u64::from(size.1) / LARGE_SHARE;
         for (index, piece) in self.pieces.iter_mut().enumerate() {
             let looks = kind.looks(dynamic, index);
             piece.shadowed = looks.is_some()
                 && dynamic.takes_ball_shadows(index)
                 && in_reach(&frame.balls, dynamic.drawn_box(index));
-            if looks.is_some() && piece.looks == looks {
+            if piece.looks == looks {
                 piece.still_frames = piece.still_frames.saturating_add(1);
                 continue;
             }
-            piece.looks = looks;
-            piece.still_frames = 0;
-            if let Some(sprite) = piece.sprite.take() {
+            if let (Some(before), Some(sprite)) = (piece.looks, piece.sprite.take()) {
                 atlas.wasted += pixels(sprite.area);
+                piece.earlier.push((before, sprite));
             }
+            piece.looks = looks;
+            let known = piece.earlier.iter().position(|(l, _)| Some(*l) == looks);
+            if let Some(known) = known {
+                let (_, sprite) = piece.earlier.swap_remove(known);
+                atlas.wasted -= pixels(sprite.area);
+                piece.sprite = Some(sprite);
+            }
+            // One that has only just changed before may well go on changing.
+            let at_once = looks.is_some()
+                && piece.sprite.is_none()
+                && piece.still_frames >= QUIET
+                && pixels(area(index)) > large;
+            piece.patience = if at_once { 0 } else { PATIENCE };
+            piece.still_frames = 0;
         }
 
         self.frames_since_round += 1;
-        let due = |piece: &Piece| piece.still_frames >= PATIENCE && piece.sprite.is_none();
-        if self.frames_since_round >= PATIENCE && self.pieces.iter().any(due) {
+        let waiting = |pieces: &[Piece]| -> u64 {
+            let due = (0..).zip(pieces).filter(|(_, piece)| piece.is_due());
+            due.map(|(index, _)| pixels(area(index))).sum()
+        };
+        let mut due = self.pieces.iter().filter(|piece| piece.is_due());
+        let waited = self.frames_since_round >= PATIENCE;
+        if due.any(|piece| waited || piece.patience == 0) {
             self.frames_since_round = 0;
-            let area = |index| {
-                let bounds = dynamic.drawn_box(index);
-                Flat::occupied_pixels(camera, std::iter::once(bounds), size)
-            };
-            let mut taken = atlas.shelves.place_all(&mut self.pieces, due, area);
-            let missing: u64 = (0..)
-                .zip(&self.pieces)
-                .filter(|(_, piece)| due(piece))
-                .map(|(index, _)| pixels(area(index)))
-                .sum();
+            let mut taken = atlas.shelves.place_all(&mut self.pieces, area);
+            let missing = waiting(&self.pieces);
             let grows = self.screens < MOST_SCREENS;
             let crowded = atlas.wasted * if grows { 4 } else { 16 } > atlas.shelves.pixels();
             if missing != 0 && (crowded || grows) {
@@ -382,8 +412,9 @@ impl Resting {
                 atlas = self.atlas.as_mut().expect("made above");
                 for piece in &mut self.pieces {
                     piece.sprite = None;
+                    piece.earlier.clear();
                 }
-                taken = atlas.shelves.place_all(&mut self.pieces, due, area);
+                taken = atlas.shelves.place_all(&mut self.pieces, area);
             }
             if !taken.is_empty() {
                 let mut encoder = device.create_command_encoder(&Default::default());
@@ -680,11 +711,10 @@ impl Shelves {
     fn place_all(
         &mut self,
         pieces: &mut [Piece],
-        due: impl Fn(&Piece) -> bool,
         area: impl Fn(usize) -> [u32; 4],
     ) -> Vec<(usize, Sprite)> {
         let mut waiting: Vec<(usize, [u32; 4])> = (0..pieces.len())
-            .filter(|&index| due(&pieces[index]))
+            .filter(|&index| pieces[index].is_due())
             .map(|index| (index, area(index)))
             .collect();
         waiting.sort_by_key(|(_, area)| std::cmp::Reverse(area[3]));
@@ -732,11 +762,15 @@ mod tests {
 
     #[test]
     fn pieces_of_mixed_heights_are_placed_without_wasting_rows() {
-        let mut pieces: Vec<Piece> = (0..8).map(|_| Piece::default()).collect();
+        let due = || Piece {
+            looks: Some((Mat4::IDENTITY, 0)),
+            ..Default::default()
+        };
+        let mut pieces: Vec<Piece> = (0..8).map(|_| due()).collect();
         let height = |index: usize| [40, 10][index % 2];
         let area = |index| [0, 0, 50, height(index)];
         // In the order they come, every row would be 40 high and take 160.
-        let taken = Shelves::new((100, 100)).place_all(&mut pieces, |_| true, area);
+        let taken = Shelves::new((100, 100)).place_all(&mut pieces, area);
         assert_eq!(taken.len(), 8);
         assert!(pieces.iter().all(|piece| piece.sprite.is_some()));
     }

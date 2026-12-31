@@ -21,6 +21,10 @@ use vpw_math::{Mat4, Vec3};
 /// How many frames a layer keeps still before it is merged, and how many there
 /// are at least between two merges.
 const PATIENCE: u32 = 30;
+/// The same for a layer that kept still and then changed at once. A large share
+/// of the screen of those does not wait for the next merge either.
+const PATIENCE_AT_ONCE: u32 = 2;
+const LARGE_SHARE: f32 = 0.05;
 /// The same between merges that only save a small area.
 const PATIENCE_FOR_LITTLE: u32 = 240;
 /// How many layers deep they have to be for their sum to be worth its memory.
@@ -61,6 +65,8 @@ struct Layer {
     now: Option<Looks>,
     area: Area,
     still_frames: u32,
+    /// How many of those it takes to be merged.
+    patience: u32,
     mergeable: bool,
     shadowed: bool,
     /// What it looked like when it was merged, if it was.
@@ -78,6 +84,10 @@ impl Layer {
         }
         self.sort = observed.sort;
         self.now = observed.looks;
+        self.patience = match self.still_frames {
+            PATIENCE.. => PATIENCE_AT_ONCE,
+            _ => PATIENCE,
+        };
         self.still_frames = 0;
         self.area = if self.now.is_some() { area() } else { [0; 4] };
     }
@@ -87,7 +97,7 @@ impl Layer {
     }
 
     fn is_due(&self) -> bool {
-        let settled = self.still_frames >= PATIENCE;
+        let settled = self.still_frames >= self.patience;
         self.differs() && settled && (self.mergeable || self.now.is_none())
     }
 
@@ -303,7 +313,7 @@ impl StillLayers {
         for (index, layer) in lit.iter_mut().enumerate() {
             let drawn = flashers.layer_looks(index);
             let observed = Observed {
-                looks: drawn.map(|(revision, _)| (Mat4::IDENTITY, revision)),
+                looks: drawn.map(|(revision, _)| (Mat4::IDENTITY, u64::from(revision))),
                 sort: match drawn {
                     Some((_, true)) => Sort::Tinting,
                     _ => Sort::Covering,
@@ -317,21 +327,23 @@ impl StillLayers {
 
     /// Whether enough has settled to be merged now.
     fn is_worthwhile(&self, size: (u32, u32)) -> bool {
-        if self.frames_since_merge < PATIENCE || !self.layers.iter().any(Layer::is_due) {
+        if !self.layers.iter().any(Layer::is_due) {
             return false;
         }
+        let waited = self.frames_since_merge >= PATIENCE;
         let area = |areas: &[Area]| areas.iter().copied().map(pixels).sum::<u64>() as f32;
         if self.sum.is_none() {
             let settled = self.layers.iter();
             let settled = settled.filter(|layer| layer.is_translucent() && layer.is_due());
             let areas: Vec<Area> = settled.map(|layer| layer.area).collect();
             let cover = disjoint(areas.iter().copied());
-            return area(&areas) > area(&cover) * WORTHWHILE_DEPTH;
+            return waited && area(&areas) > area(&cover) * WORTHWHILE_DEPTH;
         }
         let due = self.layers.iter().filter(|layer| layer.is_due());
         let due = area(&disjoint(due.flat_map(Layer::areas)));
-        let little = (u64::from(size.0) * u64::from(size.1)) as f32 / 100.0;
-        due > little || self.frames_since_merge >= PATIENCE_FOR_LITTLE
+        let screen = (u64::from(size.0) * u64::from(size.1)) as f32;
+        let enough = if waited { 0.01 } else { LARGE_SHARE };
+        due > screen * enough || self.frames_since_merge >= PATIENCE_FOR_LITTLE
     }
 
     fn merge(

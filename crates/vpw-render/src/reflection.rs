@@ -129,7 +129,7 @@ pub(crate) struct ReflectionCache {
     transmission: Vec<(usize, crate::lights::GpuLight)>,
     pub stats: ReflectionStats,
     batches: Vec<Rect>,
-    parts: Vec<(Option<(Mat4, u32)>, Rect)>,
+    parts: Vec<(Option<crate::flat::Looks>, Rect)>,
     changed_images: HashSet<String>,
 }
 

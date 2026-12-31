@@ -113,7 +113,9 @@ struct Part {
     material_transparent: bool,
     transparency_by_alpha: [bool; 2],
     image: String,
-    image_revision: u32,
+    /// Told from its image, tint and appearance: the same again when a script
+    /// puts back what it had changed.
+    surface: u64,
     appearance: [f32; 2],
     tint: [f32; 3],
     primitive_depth_mask: Option<bool>,
@@ -143,6 +145,17 @@ struct Part {
     /// −7 and the flippers at +15, so the field is drawn first and the
     /// flippers over it, which is the way round they are built.
     sort_key: f32,
+}
+
+impl Part {
+    fn note_surface(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        self.image.to_ascii_lowercase().hash(&mut hasher);
+        self.tint.map(f32::to_bits).hash(&mut hasher);
+        self.appearance.map(f32::to_bits).hash(&mut hasher);
+        self.surface = hasher.finish();
+    }
 }
 
 /// Everything that moves, ready to draw.
@@ -316,7 +329,7 @@ impl DynamicParts {
                     transparency_by_alpha: [false, true]
                         .map(|alpha| material.is_some_and(|m| m.is_transparent(alpha))),
                     image: mesh.image.clone(),
-                    image_revision: 0,
+                    surface: 0,
                     appearance: [disable_lighting, 0.0],
                     tint: [1.0; 3],
                     primitive_depth_mask: None,
@@ -441,6 +454,8 @@ impl DynamicParts {
             material_data.push(data);
         }
 
+        parts.iter_mut().for_each(Part::note_surface);
+
         // The order the transparent pass walks in, worked out once: by each
         // piece's own depth bias, more negative last. Stable, so everything at
         // the same bias — which is nearly every table — comes out exactly as
@@ -515,7 +530,7 @@ impl DynamicParts {
     pub(crate) fn looks(&self, index: usize) -> Option<crate::flat::Looks> {
         let part = &self.parts[index];
         let solid = part.visible && !part.transparent && part.layer.is_none();
-        (solid && part.index_count != 0).then_some((part.written, part.image_revision))
+        (solid && part.index_count != 0).then_some((part.written, part.surface))
     }
 
     /// The same for one that can be seen through and still hides what is drawn
@@ -524,7 +539,7 @@ impl DynamicParts {
         let part = &self.parts[index];
         let glass = part.transparent && part.primitive_depth_mask == Some(true);
         let drawn = part.visible && part.layer.is_none() && part.index_count != 0;
-        (glass && drawn).then_some((part.written, part.image_revision))
+        (glass && drawn).then_some((part.written, part.surface))
     }
 
     /// The same for whatever is drawn among the layers over the table, light and
@@ -532,8 +547,7 @@ impl DynamicParts {
     pub(crate) fn layer_drawn(&self, index: usize) -> Option<crate::flat::Looks> {
         let part = &self.parts[index];
         let shows = part.layer.as_ref().is_none_or(LightLayer::contributes);
-        (part.visible && part.index_count != 0 && shows)
-            .then_some((part.written, part.image_revision))
+        (part.visible && part.index_count != 0 && shows).then_some((part.written, part.surface))
     }
 
     /// Whether a ball between this piece and its lamp shows on it.
@@ -627,12 +641,13 @@ impl DynamicParts {
 
     pub(crate) fn reflected_parts(
         &self,
-    ) -> impl Iterator<Item = ((Vec3, Vec3), Option<(Mat4, u32)>)> + '_ {
+    ) -> impl Iterator<Item = ((Vec3, Vec3), Option<crate::flat::Looks>)> + '_ {
         self.parts.iter().enumerate().map(|(i, p)| {
             let state = (self.reflects(i) && p.visible && p.index_count != 0).then(|| {
                 (
                     p.written,
-                    p.image_revision ^ p.layer.as_ref().map_or(0, |layer| layer.written.to_bits()),
+                    p.surface
+                        ^ u64::from(p.layer.as_ref().map_or(0, |layer| layer.written.to_bits())),
                 )
             });
             (p.bounds, state)
@@ -656,7 +671,7 @@ impl DynamicParts {
         part.image.clear();
         part.image.push_str(name);
         part.image.make_ascii_lowercase();
-        part.image_revision = part.image_revision.wrapping_add(1);
+        part.note_surface();
         let picture = self.script_images.resolve(device, queue, &part.image);
         let view = picture.as_ref().map_or(&self.white, |p| &p.view);
         part.material = crate::scene::material_binding(
@@ -712,7 +727,7 @@ impl DynamicParts {
             return;
         }
         part.tint = tint;
-        part.image_revision = part.image_revision.wrapping_add(1);
+        part.note_surface();
         if let Some(layer) = &mut part.layer {
             layer.color = tint;
             let level = layer.written;
@@ -740,7 +755,7 @@ impl DynamicParts {
             return;
         }
         part.appearance = appearance;
-        part.image_revision = part.image_revision.wrapping_add(1);
+        part.note_surface();
         part.transparent = part.primitive_depth_mask == Some(false)
             || part.material_transparent
             || appearance[1] != 0.0;

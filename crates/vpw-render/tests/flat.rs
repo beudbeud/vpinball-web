@@ -438,6 +438,8 @@ fn what_keeps_still_looks_the_same_from_a_picture() {
 
     // One moves partly under the other, whose picture has to hide it.
     let below = Vec3::new(80.0, 0.0, -40.0);
+    place(&mut gpu, 0, left + Vec3::X);
+    gpu.render(&uploaded, &camera);
     place(&mut gpu, 0, below);
     let under = gpu.render(&uploaded, &camera);
     assert_eq!(gpu.flat_savings().0, 1, "only the one that moved is live");
@@ -455,6 +457,26 @@ fn what_keeps_still_looks_the_same_from_a_picture() {
     same("a toy above another", &fresh(&mut gpu), &over);
     place(&mut gpu, 0, below);
     same("a toy under another", &fresh(&mut gpu), &under);
+
+    // One that kept still and changes once does not wait for its new picture.
+    settle(&mut gpu);
+    let tint = |gpu: &mut Offscreen, tint| {
+        let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+        dynamic.set_part_tint(0, tint);
+    };
+    tint(&mut gpu, [0.0, 1.0, 0.0]);
+    let recolored = gpu.render(&uploaded, &camera);
+    assert_eq!(gpu.flat_savings().0, 2, "pictured in the same frame");
+    // Changing again right away would leave it live, had it no picture yet.
+    tint(&mut gpu, [1.0, 0.0, 0.0]);
+    let restored = gpu.render(&uploaded, &camera);
+    assert_eq!(gpu.flat_savings().0, 2, "the picture it had before");
+    same("the color it had", &fresh(&mut gpu), &restored);
+    let changes = worst_diff(&recolored, &restored);
+    assert!(changes > 50, "the color must show: {changes}");
+    tint(&mut gpu, [0.0, 1.0, 0.0]);
+    same("another color", &fresh(&mut gpu), &recolored);
+    tint(&mut gpu, [1.0, 0.0, 0.0]);
 
     // No lamp throws the shadow of a ball on them, so the pictures still hold.
     settle(&mut gpu);
@@ -525,6 +547,9 @@ fn glass_looks_the_same_from_a_picture() {
             for _ in 0..if pictured { 60 } else { 0 } {
                 gpu.render(&uploaded, &camera);
             }
+            // On the way there, or it would be pictured at once.
+            place(&mut gpu, 1, (places[1] + at) * 0.5);
+            gpu.render(&uploaded, &camera);
             place(&mut gpu, 1, at);
             gpu.lights.set_state(0, lamp, 1.0);
             let dynamic = gpu.dynamic.as_mut().expect("uploaded above");

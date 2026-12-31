@@ -145,8 +145,8 @@ write silence throughout the attract sequence.
 ## Williams DCS audio
 
 The Rust player runs the ADSP-2105 firmware from the local sound chips for
-`afm_113b`, `mm_109b`, `mm_109c` (DCS-95), `tom_13` and `tom_14hb` (original DCS). A CPU-only ZIP
-retains the silent startup path. A partial sound set reports the missing chip.
+`afm_113b`, `mm_109b`, `mm_109c` (DCS-95), `ij_l7`, `tom_13` and `tom_14hb`
+(original DCS). A CPU-only ZIP retains the silent startup path. A partial sound set reports the missing chip.
 The original board uses a program-space latch. DCS-95 uses a data-space
 latch and a second ROM bank register. Both feed the mixer at 48 kHz from
 the 31.25 kHz mono serial output. SPORT1 snapshots successive quarters

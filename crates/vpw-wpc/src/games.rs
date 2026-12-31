@@ -3,6 +3,8 @@
 pub enum Board {
     Dmd,
     Fliptronics,
+    /// Fliptronics with the DCS sound board, before the security chip.
+    Dcs,
     Security,
     Wpc95,
 }
@@ -37,6 +39,13 @@ pub fn find(set: &str) -> Option<Game> {
             image: "tz_94h.rom",
             board: Fliptronics,
             inverted_columns: &[(7, 0x3f), (8, 0x7f)],
+            serial: None,
+        },
+        Game {
+            set: "ij_l7",
+            image: "ijone_l7.rom",
+            board: Dcs,
+            inverted_columns: &[(4, 0x5f), (7, 0x06), (8, 0x7f), (11, 0x70), (12, 0x18)],
             serial: None,
         },
         theatre_of_magic("tom_13", "tom1_3x.rom"),
@@ -86,6 +95,12 @@ impl Game {
         }
     }
 
+    /// Indiana Jones has a ninth switch column and eight more drivers, on a
+    /// board of its own (`ij_ijRowRead` and `ij_getSol` in PinMAME's ij.c).
+    pub(crate) fn has_expansion_board(&self) -> bool {
+        self.set == "ij_l7"
+    }
+
     // PinMAME's init_afm and init_mm expose the ROM's flipper enable
     // flag as virtual solenoid 31. Other sets retain the GI relay mapping.
     fn fast_flip_address(&self) -> Option<usize> {
@@ -121,7 +136,7 @@ impl Game {
                 let sound = crate::wpcs::Wpcs::from_images(self.set, &images, rate)?;
                 self.boot_machine(image, saved, None, sound)
             }
-            Board::Security | Board::Wpc95 => {
+            Board::Dcs | Board::Security | Board::Wpc95 => {
                 let mut sound = crate::dcs::Dcs::from_images(self.set, images)?;
                 if let (Some(board), Some(gain)) = (&mut sound, self.dcs_playback_gain()) {
                     board.set_playback_gain(gain);
@@ -161,7 +176,8 @@ impl Game {
             // The firmware writes factory settings on its first power cycle.
             machine.bus.nvram_mut().fill(0xff);
             machine.reset();
-            machine.run_seconds(if self.serial.is_some() { 12.0 } else { 5.0 });
+            let has_dcs_sound = !matches!(self.board, Board::Dmd | Board::Fliptronics);
+            machine.run_seconds(if has_dcs_sound { 12.0 } else { 5.0 });
         }
         machine.reset();
         for &(column, mask) in self.inverted_columns {

@@ -55,6 +55,19 @@ impl Dcs {
                 ],
                 1,
             ),
+            "ij_l7" => (
+                Layout::Original,
+                &[
+                    "ijsnd_l3.u2",
+                    "ijsnd_l3.u3",
+                    "ijsnd_l3.u4",
+                    "ijsnd_l3.u5",
+                    "ijsnd_l3.u6",
+                    "ijsnd_l3.u7",
+                    "ijsnd_l3.u8",
+                ],
+                7,
+            ),
             "tom_13" | "tom_14hb" => (
                 Layout::Original,
                 &[

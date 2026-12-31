@@ -51,6 +51,8 @@ pub mod registers {
 
     // --- Alphanumeric display, on the WPCs that predate the DMD ---
     pub const ALPHAPOS: usize = 0x3FEB - 0x3FB0;
+    /// On a machine with an expansion board this address is its drivers.
+    pub const EXPANSION: usize = ALPHAPOS;
     pub const ALPHA1LO: usize = 0x3FEC - 0x3FB0;
     pub const ALPHA1HI: usize = 0x3FED - 0x3FB0;
     pub const ALPHA2LO: usize = 0x3FEE - 0x3FB0;
@@ -96,6 +98,10 @@ pub struct Asic {
     pub dcs: Option<crate::dcs::SoundBoard>,
     pub wpcs: Option<Box<crate::wpcs::Wpcs>>,
     wpc95: bool,
+    /// The sound board is a DCS, which answers on other bits than the WPCS.
+    dcs_sound: bool,
+    /// Bit 7 of the drivers selects the ninth switch column.
+    expansion_board: bool,
     controller: Option<crate::switch_controller::SwitchController>,
     dcs_second_reply: bool,
     /// The registers exactly as they were written.
@@ -106,7 +112,11 @@ pub struct Asic {
     switches: [u8; SWITCH_COLUMNS],
     /// Coin door and cabinet switches.
     pub coin_door: u8,
+    /// Switches of the ninth column, 121 to 128.
+    expansion_switches: u8,
     inverted: [u8; 8],
+    inverted_flippers: u8,
+    inverted_expansion: u8,
     flipper_matrix: Option<(u8, u8)>,
     /// Flipper switches, which come in on their own line.
     pub flipper_switches: u8,
@@ -149,13 +159,18 @@ impl Asic {
         Self {
             data,
             wpc95: false,
+            dcs_sound: false,
+            expansion_board: false,
             dcs: None,
             wpcs: None,
             controller: None,
             dcs_second_reply: false,
             switches: [0; SWITCH_COLUMNS],
             coin_door: 0,
+            expansion_switches: 0,
             inverted: [0; 8],
+            inverted_flippers: 0,
+            inverted_expansion: 0,
             flipper_matrix: None,
             flipper_switches: 0,
             // All switches open is the standard configuration.
@@ -175,7 +190,10 @@ impl Asic {
     }
 
     pub fn configure(&mut self, game: &crate::games::Game) {
-        self.wpc95 = game.board == crate::games::Board::Wpc95;
+        use crate::games::Board;
+        self.wpc95 = game.board == Board::Wpc95;
+        self.dcs_sound = !matches!(game.board, Board::Dmd | Board::Fliptronics);
+        self.expansion_board = game.has_expansion_board();
         self.controller = game
             .serial
             .map(crate::switch_controller::SwitchController::new);
@@ -185,21 +203,19 @@ impl Asic {
         self.wpc95
     }
     pub(crate) fn nvram_size(&self) -> usize {
-        if self.controller.is_some() {
-            0x3000
-        } else {
-            0x2000
-        }
+        if self.dcs_sound { 0x3000 } else { 0x2000 }
     }
 
     pub fn reset(&mut self) {
         let (switches, coin_door, dips) = (self.switches, self.coin_door, self.dip_switches);
         let wiring = (self.inverted, self.flipper_matrix);
+        let more_wiring = (self.inverted_flippers, self.inverted_expansion);
+        let boards = (self.wpc95, self.dcs_sound, self.expansion_board);
+        let expansion_switches = self.expansion_switches;
         let flippers = self.flipper_switches;
         let controller = self.controller.take();
         let dcs = self.dcs.take();
         let wpcs = self.wpcs.take();
-        let wpc95 = self.wpc95;
         *self = Self::new();
         self.controller = controller;
         self.dcs = dcs;
@@ -210,12 +226,14 @@ impl Asic {
         if let Some(board) = &mut self.dcs {
             board.reset();
         }
-        self.wpc95 = wpc95;
+        (self.wpc95, self.dcs_sound, self.expansion_board) = boards;
         if let Some(controller) = self.controller.as_mut() {
             controller.reset();
         }
         self.flipper_switches = flippers;
         (self.inverted, self.flipper_matrix) = wiring;
+        (self.inverted_flippers, self.inverted_expansion) = more_wiring;
+        self.expansion_switches = expansion_switches;
         self.switches = switches;
         self.coin_door = coin_door;
         self.dip_switches = dips;
@@ -229,9 +247,12 @@ impl Asic {
         }
         match reg {
             // The flipper switches arrive inverted: a zero means pressed.
-            r::FLIPPERS if !self.wpc95 => !self.flipper_switches,
-            r::FLIPPERSW95 if self.wpc95 => !self.flipper_switches,
+            r::FLIPPERS if !self.wpc95 => !(self.flipper_switches ^ self.inverted_flippers),
+            r::FLIPPERSW95 if self.wpc95 => !(self.flipper_switches ^ self.inverted_flippers),
             r::SWCOINDOOR => self.coin_door,
+            r::SWROWREAD if self.expansion_board && self.data[r::EXPANSION] & 0x80 != 0 => {
+                self.expansion_switches ^ self.inverted_expansion
+            }
             r::SWROWREAD => match self.controller.as_mut() {
                 Some(controller) => controller.read(&self.switches, &self.inverted),
                 None => self.switch_rows(self.data[r::SWCOLSELECT]),
@@ -243,7 +264,7 @@ impl Asic {
             r::SND_DATA if let Some(board) = &mut self.dcs => board.read_reply(),
             r::SND_CTRL if let Some(board) = &self.wpcs => board.status(),
             r::SND_DATA if let Some(board) = &mut self.wpcs => board.read_reply(),
-            r::SND_CTRL if self.controller.is_some() => u8::from(self.sound_ready) << 7,
+            r::SND_CTRL if self.dcs_sound => u8::from(self.sound_ready) << 7,
             r::SND_CTRL => u8::from(self.sound_ready),
             r::SND_DATA => {
                 self.sound_ready = false;
@@ -319,7 +340,7 @@ impl Asic {
                 self.dcs_second_reply = false;
                 self.sound_cycles_left = crate::CPU_CLOCK_HZ;
             }
-            r::SND_DATA if self.controller.is_none() && value == 0x5f => {
+            r::SND_DATA if !self.dcs_sound && value == 0x5f => {
                 self.sound_cycles_left = crate::CPU_CLOCK_HZ / 100
             }
 
@@ -375,7 +396,7 @@ impl Asic {
             self.sound_cycles_left = self.sound_cycles_left.saturating_sub(cycles);
             if self.sound_cycles_left == 0 {
                 // The silent DCS board sends two boot bytes (wmssnd.c).
-                self.dcs_second_reply = self.controller.is_some() && self.sound_reply == 0;
+                self.dcs_second_reply = self.dcs_sound && self.sound_reply == 0;
                 self.sound_reply = if self.dcs_second_reply { 0x79 } else { 1 };
                 self.sound_ready = true;
             }
@@ -431,6 +452,7 @@ impl Asic {
             33..=36 if self.flipper_matrix.is_none() => {
                 self.flipper_coils() & (1 << (number - 29)) != 0
             }
+            51..=58 if self.expansion_board => self.data[r::EXPANSION] & (1 << (number - 51)) != 0,
             _ => false,
         }
     }
@@ -461,6 +483,11 @@ impl Asic {
     }
 
     pub fn set_normally_closed(&mut self, number: u8) {
+        match number {
+            111..=118 => self.inverted_flippers |= 1 << (number - 111),
+            121..=128 => self.inverted_expansion |= 1 << (number - 121),
+            _ => {}
+        }
         if let Some((col, mask)) = matrix_position(number) {
             self.inverted[col] |= mask;
         }
@@ -497,6 +524,12 @@ impl Asic {
             self.flipper_switches = (self.flipper_switches & !mask) | if closed { mask } else { 0 };
             return true;
         }
+        if self.expansion_board && (121..=128).contains(&number) {
+            let mask = 1 << (number - 121);
+            self.expansion_switches =
+                (self.expansion_switches & !mask) | if closed { mask } else { 0 };
+            return true;
+        }
         let Some((column, mask)) = matrix_position(number) else {
             return false;
         };
@@ -515,6 +548,9 @@ impl Asic {
         let number = self.matrix_switch(number);
         if (111..=118).contains(&number) {
             return self.flipper_switches & (1 << (number - 111)) != 0;
+        }
+        if self.expansion_board && (121..=128).contains(&number) {
+            return self.expansion_switches & (1 << (number - 121)) != 0;
         }
         matrix_position(number).is_some_and(|(column, mask)| self.switches[column] & mask != 0)
     }
@@ -540,4 +576,28 @@ pub fn matrix_position(number: u8) -> Option<(usize, u8)> {
         return None;
     }
     Some((column as usize - 1, 1 << (row - 1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Asic, registers as r};
+
+    #[test]
+    fn the_expansion_board_adds_a_switch_column_and_eight_drivers() {
+        let mut asic = Asic::new();
+        assert!(!asic.set_switch(121, true));
+        asic.configure(&crate::games::find("ij_l7").unwrap());
+        asic.set_normally_closed(124);
+        assert!(asic.set_switch(121, true));
+        assert!(asic.set_switch(11, true) && asic.set_switch(12, true));
+        asic.write(r::SWCOLSELECT, 1);
+        assert_eq!(asic.read(r::SWROWREAD), 0b0011);
+        // The top bit is both the last driver and the ninth column.
+        asic.write(r::EXPANSION, 0x81);
+        assert_eq!(asic.read(r::SWROWREAD), 0b1001);
+        assert!(asic.solenoid_fired(51) && asic.solenoid_fired(58));
+        assert!(!asic.solenoid_fired(52));
+        asic.reset();
+        assert!(asic.switch_closed(121) && !asic.solenoid_fired(51));
+    }
 }

@@ -735,7 +735,9 @@ impl Machine {
             if reference
                 && matches!(
                     game.board,
-                    vpw_wpc::games::Board::Wpc95 | vpw_wpc::games::Board::Security
+                    vpw_wpc::games::Board::Wpc95
+                        | vpw_wpc::games::Board::Security
+                        | vpw_wpc::games::Board::Dcs
                 )
             {
                 Which::Native(game.set)
@@ -1560,10 +1562,11 @@ impl Machine {
         let board = self.board.borrow();
         let mut seen = self.seen_solenoids.borrow_mut();
         let mut rows = Vec::new();
-        let extra = (51..=72).take(if board.spike1_lamps().is_some() {
-            22
-        } else {
-            0
+        let extra = (51..=72).take(match &*board {
+            _ if board.spike1_lamps().is_some() => 22,
+            // The drivers of an expansion board.
+            Hardware::Wpc(_) => 8,
+            _ => 0,
         });
         for (i, number) in solenoid_numbers(matches!(&*board, Hardware::S11(_)))
             .chain(extra)

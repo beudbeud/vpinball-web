@@ -141,6 +141,44 @@ pub struct Asic {
     dmd_firq_pending: bool,
     /// State of the zero crossing.
     zero_cross: bool,
+    illumination: Illumination,
+}
+
+/// How many strings of general illumination there are.
+const STRINGS: usize = 5;
+
+/// The strings of general illumination, each behind a triac: once fired it
+/// conducts until the supply crosses zero, so the later in the half cycle the
+/// game fires it, the dimmer the string.
+#[derive(Default)]
+struct Illumination {
+    conducting: u8,
+    /// Since the last zero crossing.
+    cycles: u32,
+    fired_at: [u32; STRINGS],
+    /// For how much of the last half cycle each one conducted.
+    levels: [f32; STRINGS],
+}
+
+impl Illumination {
+    fn drive(&mut self, gates: u8) {
+        for (string, fired_at) in self.fired_at.iter_mut().enumerate() {
+            if gates & !self.conducting & (1 << string) != 0 {
+                *fired_at = self.cycles;
+            }
+        }
+        self.conducting |= gates;
+    }
+
+    fn cross_zero(&mut self, gates: u8) {
+        for (string, level) in self.levels.iter_mut().enumerate() {
+            let lit = self.conducting & (1 << string) != 0;
+            let dark = self.fired_at[string] as f32 / self.cycles.max(1) as f32;
+            *level = if lit { 1.0 - dark } else { 0.0 };
+        }
+        (self.conducting, self.cycles) = (0, 0);
+        self.drive(gates);
+    }
 }
 
 impl Default for Asic {
@@ -186,6 +224,7 @@ impl Asic {
             sound_reply: 0,
             dmd_firq_pending: false,
             zero_cross: false,
+            illumination: Default::default(),
         }
     }
 
@@ -321,6 +360,7 @@ impl Asic {
                     }
                 }
             }
+            r::GILAMPS => self.illumination.drive(value),
             r::SOLENOID1 => self.set_solenoid_group(24, value),
             r::SOLENOID2 => self.set_solenoid_group(0, value),
             r::SOLENOID3 => self.set_solenoid_group(16, value),
@@ -388,6 +428,7 @@ impl Asic {
     }
 
     pub(crate) fn advance_timer(&mut self, cycles: u32) {
+        self.illumination.cycles += cycles;
         if let Some(board) = &mut self.dcs {
             board.advance(cycles);
         } else if let Some(board) = &mut self.wpcs {
@@ -430,6 +471,12 @@ impl Asic {
     /// Flags a zero crossing of the AC line.
     pub fn tick_zero_cross(&mut self) {
         self.zero_cross = true;
+        self.illumination.cross_zero(self.data[r::GILAMPS]);
+    }
+
+    /// How bright each string of general illumination is, from zero to one.
+    pub fn illumination(&self) -> [f32; STRINGS] {
+        self.illumination.levels
     }
 
     /// The board's diagnostic LED, on bit 7.
@@ -581,6 +628,27 @@ pub fn matrix_position(number: u8) -> Option<(usize, u8)> {
 #[cfg(test)]
 mod tests {
     use super::{Asic, registers as r};
+
+    #[test]
+    fn a_string_fired_later_in_the_half_cycle_is_dimmer() {
+        let mut asic = Asic::new();
+        let mut half_cycle = |writes: [(u32, u8); 2]| {
+            for (cycles, gates) in writes {
+                asic.advance_timer(cycles);
+                asic.write(r::GILAMPS, gates);
+            }
+            asic.advance_timer(250);
+            asic.tick_zero_cross();
+            asic.illumination()
+        };
+        // A pulse is enough: it conducts for the rest of the half cycle.
+        assert_eq!(half_cycle([(250, 1), (500, 0)]), [0.75, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(half_cycle([(0, 0), (750, 2)]), [0.0, 0.25, 0.0, 0.0, 0.0]);
+        // One held on conducts from the crossing.
+        assert_eq!(half_cycle([(500, 2), (250, 2)]), [0.0, 1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(half_cycle([(0, 0), (0, 0)])[1], 1.0);
+        assert_eq!(half_cycle([(0, 0), (0, 0)]), [0.0; 5]);
+    }
 
     #[test]
     fn the_expansion_board_adds_a_switch_column_and_eight_drivers() {

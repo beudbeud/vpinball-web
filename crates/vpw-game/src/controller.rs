@@ -539,9 +539,7 @@ impl Hardware {
             Self::Pinmame(b) => b.gi(),
             Self::Spike1(_) => Vec::new(),
             Self::Sam(b) => vec![u8::from(b.outputs().gi) as f32],
-            Self::Wpc(b) => (0..5)
-                .map(|i| ((b.bus.asic.register(vpw_wpc::registers::GILAMPS) >> i) & 1) as f32)
-                .collect(),
+            Self::Wpc(b) => b.bus.asic.illumination().to_vec(),
             Self::S11(_) => Vec::new(),
             Self::Whitestar(b) => vec![f32::from(u8::from(b.board.gi_relay))],
             // A System 80's general illumination is not switched: it is on
@@ -1482,6 +1480,11 @@ impl Machine {
 
     fn poll_gis(&self, scaled: bool) -> Vec<(u8, u8)> {
         let now = self.board.borrow().gi();
+        // Scripts written for a WPC divide what they get by seven or eight.
+        let steps = match &*self.board.borrow() {
+            Hardware::Wpc(_) => 8.0,
+            _ => 1.0,
+        };
         let mut seen = self.seen_gi.borrow_mut();
         seen.resize(now.len(), 0);
         let mut rows = Vec::new();
@@ -1489,7 +1492,7 @@ impl Machine {
             let on = if scaled {
                 output_byte(*level)
             } else {
-                u8::from(*level >= 0.5)
+                (*level * steps).round() as u8
             };
             if on != seen[i] {
                 seen[i] = on;

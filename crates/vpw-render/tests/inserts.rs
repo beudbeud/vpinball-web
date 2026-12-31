@@ -200,6 +200,7 @@ fn scene(image: &str, image_mode: bool, surface_image: &str, state: f32) -> Scen
         env_image: String::new(),
         ball_decal: String::new(),
         backdrop_image: String::new(),
+        glass_is_backdrop: false,
         backdrop_color: [0.0; 3],
         score_windows: Default::default(),
         head_windows: Vec::new(),

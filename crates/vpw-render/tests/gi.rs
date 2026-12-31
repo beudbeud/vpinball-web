@@ -185,6 +185,7 @@ fn scene_with(state: f32, name: &str, wall: bool) -> Scene {
         env_image: String::new(),
         ball_decal: String::new(),
         backdrop_image: String::new(),
+        glass_is_backdrop: false,
         backdrop_color: [0.0; 3],
         score_windows: Default::default(),
         head_windows: Vec::new(),

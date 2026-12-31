@@ -3,6 +3,11 @@
 
 @group(0) @binding(0) var color : texture_2d<f32>;
 @group(0) @binding(1) var depth : texture_depth_2d;
+// See-through pieces only: how much of the light behind them comes through, and
+// that light.
+@group(0) @binding(2) var through : texture_2d<f32>;
+@group(0) @binding(3) var transmitted : texture_2d<f32>;
+@group(0) @binding(4) var transmitted_samp : sampler;
 
 struct RestingIn {
     @builtin(vertex_index) corner : u32,
@@ -14,6 +19,8 @@ struct RestingIn {
 struct RestingOut {
     @builtin(position) clip : vec4<f32>,
     @location(0) @interpolate(flat) offset : vec2<i32>,
+    // Where on the screen.
+    @location(1) uv : vec2<f32>,
 };
 
 struct Pixel {
@@ -29,6 +36,7 @@ fn vs_main(in : RestingIn) -> RestingOut {
     out.clip = vec4<f32>(select(in.rect.x, in.rect.z, right),
                          select(in.rect.y, in.rect.w, low), 0.0, 1.0);
     out.offset = in.offset;
+    out.uv = out.clip.xy * vec2<f32>(0.5, -0.5) + 0.5;
     return out;
 }
 
@@ -41,5 +49,20 @@ fn fs_main(in : RestingOut) -> Pixel {
         discard;
     }
     out.color = textureLoad(color, at, 0);
+    return out;
+}
+
+// The light behind it is the live one.
+@fragment
+fn fs_see_through(in : RestingOut) -> Pixel {
+    let at = vec2<i32>(in.clip.xy) + in.offset;
+    var out : Pixel;
+    out.depth = textureLoad(depth, at, 0);
+    if (out.depth >= 1.0) {
+        discard;
+    }
+    let light = textureSampleLevel(transmitted, transmitted_samp, in.uv, 0.0).rgb;
+    out.color = textureLoad(color, at, 0)
+        + vec4<f32>(textureLoad(through, at, 0).rgb * light, 0.0);
     return out;
 }

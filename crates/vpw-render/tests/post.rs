@@ -158,6 +158,7 @@ fn one_bright_light(intensity: f32, alpha: f32) -> Scene {
         env_image: String::new(),
         ball_decal: String::new(),
         backdrop_image: String::new(),
+        glass_is_backdrop: false,
         backdrop_color: [0.0; 3],
         score_windows: Default::default(),
         head_windows: Vec::new(),

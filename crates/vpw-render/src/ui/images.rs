@@ -111,6 +111,11 @@ impl UiRenderer {
             || columns.end > width
             || rows.end > height
         {
+            log::debug!(
+                "a {width}x{height} picture does not fit the {}x{} backglass",
+                image.texture.width(),
+                image.texture.height()
+            );
             return false;
         }
         let mut target = image.texture.as_image_copy();

@@ -252,6 +252,7 @@ impl Offscreen {
             true,
             true,
             scene.lighting.reflection_strength > 0.0,
+            self.backdrop.as_ref().map(|glass| &glass.binding),
             8,
         ) {}
     }
@@ -562,7 +563,7 @@ impl Offscreen {
             (&mut self.backdrop, &mut self.overlay, self.playfield)
         {
             let table = crate::camera::screen_quad(camera.view_projection(aspect), lo, hi);
-            glass.layout(&self.queue, aspect, o, table);
+            glass.layout(&self.queue, aspect, Some(o), table);
         }
         let gi = self.lights.gi_sources(crate::scene::MAX_GI_BULBS);
         self.post.set_occlusion(
@@ -590,6 +591,9 @@ impl Offscreen {
                 flat.occupied(projection, self.dynamic.as_ref(), &self.flashers)
             });
         self.post.set_occupied(occupied, self.pipeline.clear);
+        let backdrop = self.backdrop.as_ref().map(|glass| glass.binding.clone());
+        self.post
+            .set_backdrop(&self.device, &self.pipeline.backdrop_layout, backdrop);
         let smoothed = self
             .flat
             .as_ref()
@@ -648,6 +652,7 @@ impl Offscreen {
                 self.overlay.as_ref(),
                 camera.view_projection(aspect),
                 &frames.live,
+                self.backdrop.is_some().then(|| self.post.scene_area(false)),
             );
         } else {
             let (color, resolve) = self.post.scene_color();

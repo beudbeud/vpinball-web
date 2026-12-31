@@ -101,6 +101,7 @@ fn floor_scene() -> Scene {
         env_image: String::new(),
         ball_decal: String::new(),
         backdrop_image: String::new(),
+        glass_is_backdrop: false,
         backdrop_color: [0.0; 3],
         score_windows: Default::default(),
         head_windows: Vec::new(),
@@ -251,6 +252,24 @@ fn an_additive_flasher_brightens_and_never_darkens() {
             lit[i]
         );
     }
+}
+
+#[test]
+fn a_flasher_left_almost_out_is_only_skipped_where_nobody_can_see_it() {
+    let Some(mut held) = gpu() else { return };
+    let gpu = &mut *held;
+    let mut f = rectangle(-100.0, -100.0, 100.0, 100.0);
+    f.add_blend = true;
+    let mut shows = |opacity, modulate_vs_add| {
+        f.alpha = opacity;
+        f.modulate_vs_add = modulate_vs_add;
+        let (plain, lit) = plain_and_lit(gpu, &f);
+        plain != lit
+    };
+    assert!(!shows(1, 0.998));
+    assert!(shows(5, 0.998));
+    // As little light, but added to the table instead of multiplying it.
+    assert!(shows(1, 0.01));
 }
 
 #[test]

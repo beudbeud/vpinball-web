@@ -53,6 +53,10 @@ impl ShaderVariant {
             &mut other.dynamic_blended_depth,
         );
         swap(&mut active.dynamic_additive, &mut other.dynamic_additive);
+        swap(
+            &mut active.dynamic_additive_unshadowed,
+            &mut other.dynamic_additive_unshadowed,
+        );
         lights.swap_pipelines(&mut self.lights);
         flashers.swap_pipelines(&mut self.flashers);
     }

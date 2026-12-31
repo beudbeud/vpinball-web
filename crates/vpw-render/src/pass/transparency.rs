@@ -27,6 +27,7 @@ enum Source {
     Surface,
     Moving,
     MovingDepth,
+    Pictured,
     Additive,
     Light,
     Flasher,
@@ -48,6 +49,7 @@ pub(crate) fn draw_layers(
     flashers: Option<&Flashers>,
     filter: impl Fn(&Batch) -> bool,
     part_visible: impl Fn(usize) -> bool,
+    pictures: Option<&crate::flat::Resting>,
 ) {
     let mut layers = Vec::new();
     for (index, batch) in scene.batches.iter().enumerate() {
@@ -66,6 +68,8 @@ pub(crate) fn draw_layers(
             }
             let source = if additive {
                 Source::Additive
+            } else if pictures.is_some_and(|pictures| pictures.covers(index)) {
+                Source::Pictured
             } else if depth_mask {
                 Source::MovingDepth
             } else {
@@ -121,7 +125,11 @@ pub(crate) fn draw_layers(
             }
             Source::Moving | Source::MovingDepth | Source::Additive => {
                 let shader = if run[0].source == Source::Additive {
-                    &pipeline.dynamic_additive
+                    if pipeline.ball_shadows {
+                        &pipeline.dynamic_additive
+                    } else {
+                        &pipeline.dynamic_additive_unshadowed
+                    }
                 } else if run[0].source == Source::MovingDepth {
                     &pipeline.dynamic_blended_depth
                 } else {
@@ -133,6 +141,9 @@ pub(crate) fn draw_layers(
                     .expect("queued moving parts")
                     .draw_layers(pass, indices);
             }
+            Source::Pictured => pictures
+                .expect("queued pictures")
+                .draw_pieces(pass, indices),
             Source::Light => lights.expect("queued lights").draw_segments(
                 pass,
                 &pipeline.frame_bind_group,
@@ -142,6 +153,7 @@ pub(crate) fn draw_layers(
                 pass,
                 &pipeline.light_frame_bind_group,
                 indices,
+                pipeline.ball_shadows,
             ),
         }
     }

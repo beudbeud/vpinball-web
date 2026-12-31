@@ -26,18 +26,26 @@ fn vs_layer(in : VsIn) -> LayerOut {
 
 @fragment
 fn fs_layer(in : LayerOut) -> @location(0) vec4<f32> {
+    return layer_light(in) * ball_visibility(material.shadow_light, in.world);
+}
+
+// Without the shadows of the balls, which are most of the work of the above.
+@fragment
+fn fs_unshadowed_layer(in : LayerOut) -> @location(0) vec4<f32> {
+    return layer_light(in);
+}
+
+fn layer_light(in : LayerOut) -> vec4<f32> {
     if (any(frame.clip != vec4<f32>(0.0))) {
         if (dot(in.world, frame.clip.xyz) + frame.clip.w < 0.0) {
-            discard;
+            return vec4<f32>(0.0);
         }
     }
     // `staticColor_Alpha * tex2D(...)`, componentwise and including the alpha
     // (`BasicShader.hlsl:432`): the texture's own alpha is the layer's
     // coverage. Every layer has a texture, white where the table names none.
-    let layer = material.base_color * textureSample(tex, samp, in.uv);
-    // Empty texels need neither a ball shadow nor an HDR destination blend.
-    if (layer.a == 0.0 || all(layer.rgb == vec3<f32>(0.0))) {
-        discard;
-    }
-    return layer * ball_visibility(material.shadow_light, in.world);
+    //
+    // Nothing here discards: zero adds nothing just as well, and a layer that
+    // may discard costs a small GPU much more, over the whole of its outline.
+    return material.base_color * textureSample(tex, samp, in.uv);
 }

@@ -112,7 +112,9 @@ impl Catalog {
         if rom.embedded {
             text.push_str(" · embedded");
         }
-        let supported = ["t2_l8", "taf_l7", "tz_94h", "tom_13", "afm_113b", "mm_109b"];
+        let supported = [
+            "t2_l8", "taf_l7", "tz_94h", "tom_13", "afm_113b", "mm_109b", "mm_109c",
+        ];
         if set == "tom_14hb" {
             text.push_str(" · U22 error. Add tom_13.zip for arcade play.");
             return (text, false);

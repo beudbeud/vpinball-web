@@ -361,6 +361,7 @@ pub fn draw_full(
         flashers,
         filter,
         |_| true,
+        None,
     );
 
     // A display the table placed itself goes over everything, which is where

@@ -144,6 +144,7 @@ fn floor_with_lamp() -> Scene {
         env_image: String::new(),
         ball_decal: String::new(),
         backdrop_image: String::new(),
+        glass_is_backdrop: false,
         backdrop_color: [0.0; 3],
         score_windows: Default::default(),
         head_windows: Vec::new(),
@@ -450,14 +451,100 @@ fn what_keeps_still_looks_the_same_from_a_picture() {
     place(&mut gpu, 0, below);
     same("a toy under another", &fresh(&mut gpu), &under);
 
-    // A ball darkens what it is close to, so that is drawn live again.
+    // No lamp throws the shadow of a ball on them, so the pictures still hold.
     settle(&mut gpu);
     let ball =
         Mat4::from_translation(Vec3::new(150.0, 0.0, 260.0)) * Mat4::from_scale(Vec3::splat(25.0));
     let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
     dynamic.set_ball_transform(0, Some(ball));
-    gpu.render(&uploaded, &camera);
-    assert_eq!(gpu.flat_savings().0, 1, "the ball is next to one of them");
+    let beside = gpu.render(&uploaded, &camera);
+    assert_eq!(gpu.flat_savings().0, 2);
+    same("a ball next to a toy", &fresh(&mut gpu), &beside);
+}
+
+/// The same for what can be seen through. The light of the lamps behind is not
+/// in the pictures, and has to come through them all the same.
+#[test]
+fn glass_looks_the_same_from_a_picture() {
+    let _others = gpu();
+    let gpu = pollster::block_on(Offscreen::with_samples(W, H, Some(1)));
+    let Ok(mut gpu) = gpu else { return };
+    let mut scene = floor_with_lamp();
+    scene.lights[0].falloff_radius = 700.0;
+    let mut glass = scene.materials[0].clone();
+    glass.name = "glass".into();
+    glass.base_color = [0.7, 0.3, 0.2];
+    glass.opacity = 0.5;
+    glass.opacity_active = true;
+    scene.materials.push(glass);
+    let camera = top_down();
+    let uploaded = gpu.upload(&scene);
+    gpu.upload_lights(&scene);
+    let places = [
+        Vec3::new(-60.0, 0.0, 150.0),
+        Vec3::new(40.0, 30.0, 300.0),
+        Vec3::new(130.0, -90.0, 220.0),
+    ];
+    let mut parts = places.map(toy);
+    for part in &mut parts[..2] {
+        part.mesh.material = "glass".into();
+        part.anim = vpw_table::animation::Animation::Primitive {
+            index: 0,
+            origin_z: 0.0,
+            depth_mask: true,
+            lamp_index: None,
+        };
+    }
+    gpu.upload_dynamic(&scene, &parts);
+    gpu.set_bloom(0.0);
+
+    let place = |gpu: &mut Offscreen, piece: usize, at: Vec3| {
+        let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+        dynamic.set_part_transform(piece, toy_place(at));
+    };
+    let ball =
+        Mat4::from_translation(Vec3::new(-60.0, 0.0, 30.0)) * Mat4::from_scale(Vec3::splat(25.0));
+    // Whether the lamp is lit, where the second glass is, and if a ball runs
+    // under the first, with how many of the three are pictures then.
+    let moments = [
+        (1.0, places[1], None, 3),
+        (0.0, places[1], None, 3),
+        (1.0, places[1], Some(ball), 3),
+        (1.0, Vec3::new(-20.0, 60.0, 300.0), None, 2),
+    ];
+    let mut frames = |pictured: bool| {
+        moments.map(|(lamp, at, ball, count)| {
+            place(&mut gpu, 1, places[1]);
+            gpu.lights.set_state(0, 1.0, 1.0);
+            gpu.flat_on(&uploaded, &camera);
+            for _ in 0..if pictured { 60 } else { 0 } {
+                gpu.render(&uploaded, &camera);
+            }
+            place(&mut gpu, 1, at);
+            gpu.lights.set_state(0, lamp, 1.0);
+            let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+            dynamic.set_ball_transform(0, ball);
+            // The light that comes through is refreshed every few frames.
+            for _ in 0..8 {
+                gpu.render(&uploaded, &camera);
+            }
+            let picture = gpu.render(&uploaded, &camera);
+            let expected = if pictured { count } else { 0 };
+            assert_eq!(gpu.flat_savings().0, expected);
+            let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+            dynamic.set_ball_transform(0, None);
+            picture
+        })
+    };
+    let live = frames(false);
+    let settled = frames(true);
+    let shows = mean_diff(&live[0], &live[1]);
+    assert!(shows > 0.5, "the lamp has to show: {shows:.3}");
+    for (moment, (live, settled)) in live.iter().zip(&settled).enumerate() {
+        let diff = mean_diff(live, settled);
+        println!("moment {moment}: {diff:.3}, lamp {shows:.3}");
+        assert!(diff < 0.1, "moment {moment}: mean difference {diff:.3}");
+    }
 }
 
 /// A square of light lying on the floor, as a baked table carries them.

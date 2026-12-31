@@ -44,6 +44,30 @@ struct GpuFlasher {
     shadow_light: [f32; 4],
 }
 
+impl GpuFlasher {
+    /// Whether an additive flasher changes no pixel by more than about one
+    /// step of a screen's 255. Scripts that fade one out often leave it at a
+    /// hundredth of its strength, over the whole table and for good.
+    fn is_imperceptible(&self) -> bool {
+        let [red, green, blue, opacity] = self.color;
+        let [filter_amount, modulation, ..] = self.blend;
+        if self.tests[3] == 0.0 || modulation < 0.0 {
+            return false;
+        }
+        // Two filters can take color and coverage above one.
+        let gain = match self.tests[2] {
+            1.0 => 1.0 + filter_amount.abs(),
+            3.0 => filter_amount.abs().max(1.0),
+            _ => 1.0,
+        };
+        let gain = gain * gain;
+        let light = red.max(green).max(blue) * opacity * gain;
+        // One part brightens what is under it, the other adds to it, which
+        // shows much sooner on black.
+        light * modulation <= 0.0101 && light * (1.0 - modulation) <= 0.00015
+    }
+}
+
 /// A corner of the outline: position on the table and texel.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -97,6 +121,8 @@ pub struct Flashers {
     /// Additive: the modulating reverse-subtract blend.
     add: wgpu::RenderPipeline,
     absorb: wgpu::RenderPipeline,
+    /// The same three for a flasher with one picture and no shadows on it.
+    pictures_only: [wgpu::RenderPipeline; 3],
     /// The display, painted and additive (`EnableAlphaBlend`,
     /// `RenderDevice.cpp:2497-2505`, as `flasher.cpp:1332` calls it).
     dmd_alpha: wgpu::RenderPipeline,
@@ -156,6 +182,7 @@ impl Flashers {
         std::mem::swap(&mut self.alpha, &mut other.alpha);
         std::mem::swap(&mut self.add, &mut other.add);
         std::mem::swap(&mut self.absorb, &mut other.absorb);
+        std::mem::swap(&mut self.pictures_only, &mut other.pictures_only);
         std::mem::swap(&mut self.dmd_alpha, &mut other.dmd_alpha);
         std::mem::swap(&mut self.dmd_add, &mut other.dmd_add);
     }
@@ -293,7 +320,16 @@ impl Flashers {
 
         let dmd = Self::dmd_texture(device, DMD_PLACEHOLDER.0, DMD_PLACEHOLDER.1);
 
+        // The benchmark reference predates the entry point.
+        let picture = if source.contains("fn fs_picture(") {
+            "fs_picture"
+        } else {
+            "fs_flasher"
+        };
+
         Self {
+            pictures_only: [painted, additive, wgpu::BlendComponent::OVER]
+                .map(|blend| make("vpw-flasher-picture", picture, blend)),
             alpha: make("vpw-flasher", "fs_flasher", painted),
             add: make("vpw-flasher-add", "fs_flasher", additive),
             absorb: make(
@@ -806,6 +842,7 @@ impl Flashers {
             // Both display blends are neutral at zero opacity. Skip the
             // thirteen taps without changing which display owns the HUD.
             .filter(|(_, e)| e.shape.mode != RenderMode::Dmd || e.data.res[2] != 0.0)
+            .filter(|(_, e)| e.shape.mode == RenderMode::Dmd || !e.data.is_imperceptible())
             .map(|(i, e)| (i, e.shape.sort_depth(&e.state)))
     }
 
@@ -814,6 +851,7 @@ impl Flashers {
         pass: &mut wgpu::RenderPass<'_>,
         frame: &wgpu::BindGroup,
         order: impl Iterator<Item = usize>,
+        ball_shadows: bool,
     ) {
         let (Some(vertices), Some(indices)) = (&self.vertices, &self.indices) else {
             return;
@@ -825,9 +863,16 @@ impl Flashers {
         let mut current: Option<&wgpu::RenderPipeline> = None;
         for i in order {
             let e = &self.entries[i];
+            let one_picture = e.data.blend[2] == 0.0;
+            let shadowed = ball_shadows && e.data.shadow_light[3] > 0.0;
             let pipeline = match (e.shape.mode, e.state.blend_mode) {
                 (RenderMode::Dmd, BlendMode::Painted) => &self.dmd_alpha,
                 (RenderMode::Dmd, _) => &self.dmd_add,
+                (_, blend) if one_picture && !shadowed => match blend {
+                    BlendMode::Painted => &self.pictures_only[0],
+                    BlendMode::Add => &self.pictures_only[1],
+                    BlendMode::Absorb => &self.pictures_only[2],
+                },
                 (_, BlendMode::Painted) => &self.alpha,
                 (_, BlendMode::Add) => &self.add,
                 (_, BlendMode::Absorb) => &self.absorb,
@@ -839,5 +884,26 @@ impl Flashers {
             pass.set_bind_group(1, &e.bind_group, &[]);
             pass.draw_indexed(e.first_index..e.first_index + e.index_count, 0, 0..1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GpuFlasher;
+
+    #[test]
+    fn only_a_filter_that_adds_makes_a_faint_flasher_worth_drawing() {
+        let faint = |filter: f32| GpuFlasher {
+            model: [[0.0; 4]; 4],
+            color: [1.0, 1.0, 1.0, 0.01],
+            tests: [-1.0, -1.0, filter, 1.0],
+            blend: [1.0, 0.998, 1.0, 0.0],
+            res: [0.0; 4],
+            shadow_light: [0.0; 4],
+        };
+        const ADDITIVE: f32 = 1.0;
+        const OVERLAY: f32 = 2.0;
+        assert!(faint(OVERLAY).is_imperceptible());
+        assert!(!faint(ADDITIVE).is_imperceptible());
     }
 }

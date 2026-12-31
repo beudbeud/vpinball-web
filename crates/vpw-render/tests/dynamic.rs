@@ -100,6 +100,7 @@ fn floor_scene() -> Scene {
         env_image: String::new(),
         ball_decal: String::new(),
         backdrop_image: String::new(),
+        glass_is_backdrop: false,
         backdrop_color: [0.0; 3],
         score_windows: Default::default(),
         head_windows: Vec::new(),
@@ -633,6 +634,10 @@ fn a_layer_of_light_adds_to_the_table_rather_than_covering_it() {
     // And on.
     gpu.dynamic.as_mut().unwrap().set_layer_level(0, 1.0);
     let lit = gpu.render(&uploaded, &camera);
+    gpu.pipeline.ball_shadows = false;
+    let unshadowed = gpu.render(&uploaded, &camera);
+    gpu.pipeline.ball_shadows = true;
+    assert!(lit == unshadowed, "there is no ball to throw a shadow");
 
     let px = changed(&dark, &lit);
     assert!(

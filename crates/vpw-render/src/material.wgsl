@@ -347,15 +347,33 @@ fn clip_reflection(world : vec3<f32>) {
 
 @fragment
 fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
-    return shade_surface(in, false);
+    return shade_surface(in, false, false);
 }
 
 @fragment
 fn fs_blended(in : VsOut) -> @location(0) vec4<f32> {
-    return shade_surface(in, true);
+    return shade_surface(in, true, false);
 }
 
-fn shade_surface(in : VsOut, read_only_depth : bool) -> vec4<f32> {
+// A see-through piece on its own, for `flat/resting.rs`. The light of the
+// lamps behind it changes all the time, so what it lets through is kept apart
+// and the light is added when the picture is shown.
+struct Pictured {
+    @location(0) color   : vec4<f32>,
+    @location(1) through : vec4<f32>,
+};
+
+var<private> lets_through : vec3<f32>;
+
+@fragment
+fn fs_pictured(in : VsOut) -> Pictured {
+    var out : Pictured;
+    out.color = shade_surface(in, false, true);
+    out.through = vec4<f32>(lets_through, out.color.a);
+    return out;
+}
+
+fn shade_surface(in : VsOut, read_only_depth : bool, pictured : bool) -> vec4<f32> {
     clip_reflection(in.world);
 
     // The original's two routes: `ps_main` without texture
@@ -655,9 +673,14 @@ fn shade_surface(in : VsOut, read_only_depth : bool) -> vec4<f32> {
         // there as magic; the alpha is in it because a surface that is barely
         // there transmits barely anything.
         if (material.blend.z < 1.0) {
-            let uv = in.clip.xy * frame.screen.xy;
-            let through = textureSampleLevel(transmitted, transmitted_samp, uv, 0.0).rgb;
-            color = color + sqrt(diffuse) * through * alpha * (1.0 - material.blend.z);
+            let share = sqrt(diffuse) * alpha * (1.0 - material.blend.z);
+            if (pictured) {
+                lets_through = share * material.tint.rgb;
+            } else {
+                let uv = in.clip.xy * frame.screen.xy;
+                let through = textureSampleLevel(transmitted, transmitted_samp, uv, 0.0).rgb;
+                color = color + share * through;
+            }
         }
     }
 

@@ -54,17 +54,6 @@ fn vs_main(@builtin(vertex_index) i : u32) -> VsOut {
     return out;
 }
 
-// Reinhard, `FBShader.fxh:42`.
-//
-// The luminance weight is the Y row of the CIE RGB to XYZ matrix, and 0.25 is
-// `BURN_HIGHLIGHTS` — how far a highlight is allowed to burn before it stops
-// getting brighter. The cap keeps an infinity from propagating; the original
-// notes it saw those drawn as black blobs on NVidia hardware.
-fn tone_map(color : vec3<f32>) -> vec3<f32> {
-    let l = min(dot(color, vec3<f32>(0.176204, 0.812985, 0.0108109)), 1000.0);
-    return color * ((l * 0.25 + 1.0) / (l + 1.0));
-}
-
 // What counts as bright enough to bloom. `FBShader.hlsl:305`.
 //
 // Not a hard threshold: below 2.5 nothing blooms, above 2.5 everything above it

@@ -105,6 +105,7 @@ impl LightLayer {
 /// One moving piece: a range of indices, a material and a matrix.
 struct Part {
     reflected: bool,
+    takes_ball_shadows: bool,
     bounds: (Vec3, Vec3),
     first_index: u32,
     index_count: u32,
@@ -293,6 +294,7 @@ impl DynamicParts {
             (
                 Part {
                     reflected: true,
+                    takes_ball_shadows: false,
                     bounds: mesh.vertices.iter().fold(
                         (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
                         |(lo, hi), v| {
@@ -365,6 +367,7 @@ impl DynamicParts {
             }
             let surface = scene.effects.surface(&part.mesh);
             part_made.reflected = surface.reflected;
+            part_made.takes_ball_shadows = surface.shadow_light[3] > 0.0;
             data.set_surface_effects(surface.strength, surface.shadow_light);
             parts.push(part_made);
             material_data.push(data);
@@ -513,6 +516,20 @@ impl DynamicParts {
         let part = &self.parts[index];
         let solid = part.visible && !part.transparent && part.layer.is_none();
         (solid && part.index_count != 0).then_some((part.written, part.image_revision))
+    }
+
+    /// The same for one that can be seen through and still hides what is drawn
+    /// after it behind it.
+    pub(crate) fn see_through_looks(&self, index: usize) -> Option<crate::flat::Looks> {
+        let part = &self.parts[index];
+        let glass = part.transparent && part.primitive_depth_mask == Some(true);
+        let drawn = part.visible && part.layer.is_none() && part.index_count != 0;
+        (glass && drawn).then_some((part.written, part.image_revision))
+    }
+
+    /// Whether a ball between this piece and its lamp shows on it.
+    pub(crate) fn takes_ball_shadows(&self, index: usize) -> bool {
+        self.parts[index].takes_ball_shadows
     }
 
     /// The layers of light that are drawn on what never moves, with the lamp

@@ -34,11 +34,17 @@ pub struct TablePipeline {
     pub dynamic_opaque: wgpu::RenderPipeline,
     pub dynamic_blended: wgpu::RenderPipeline,
     pub dynamic_blended_depth: wgpu::RenderPipeline,
+    /// The same into the pictures of see-through pieces. See `flat/resting.rs`.
+    pub(crate) dynamic_pictured: Option<wgpu::RenderPipeline>,
     /// For the pieces that are **light** rather than things: added to what is
     /// already drawn, writing no depth and culling nothing, exactly as the
     /// original does for a primitive with Additive Blend
     /// (`primitive.cpp:1166`). See [`vpw_table::geometry::Additive`].
     pub dynamic_additive: wgpu::RenderPipeline,
+    /// The same where balls throw no shadows.
+    pub dynamic_additive_unshadowed: wgpu::RenderPipeline,
+    /// Whether balls throw shadows on the light of lamps.
+    pub ball_shadows: bool,
     pub frame_layout: wgpu::BindGroupLayout,
     /// The camera on its own, without the environment or the transmitted-light
     /// buffer. The light halos want only this, and binding them the full frame
@@ -357,7 +363,6 @@ impl TablePipeline {
         /// parts.
         type Stages = (&'static str, &'static str, wgpu::ColorWrites);
         const SURFACE: Stages = ("vs_main", "fs_main", wgpu::ColorWrites::COLOR);
-        const LAYER: Stages = ("vs_layer", "fs_layer", wgpu::ColorWrites::COLOR);
         const DEPTH: Stages = ("vs_main", "fs_nothing", wgpu::ColorWrites::empty());
         // Surfaces that write no depth, whose empty fragments can be skipped.
         // The benchmark reference predates their entry point.
@@ -366,11 +371,11 @@ impl TablePipeline {
         } else {
             SURFACE
         };
-        let make_with = |name: &str,
+        let make_into = |name: &str,
                          module: &wgpu::ShaderModule,
-                         (vertex_stage, fragment_stage, write_mask): Stages,
+                         (vertex_stage, fragment_stage): (&str, &str),
                          pipeline_layout: &wgpu::PipelineLayout,
-                         blend: Option<wgpu::BlendState>,
+                         targets: &[Option<wgpu::ColorTargetState>],
                          depth_write: bool,
                          cull: Option<wgpu::Face>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -385,11 +390,7 @@ impl TablePipeline {
                 fragment: Some(wgpu::FragmentState {
                     module,
                     entry_point: Some(fragment_stage),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend,
-                        write_mask,
-                    })],
+                    targets,
                     compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
@@ -419,6 +420,30 @@ impl TablePipeline {
                 multiview_mask: None,
                 cache: None,
             })
+        };
+
+        let make_with = |name: &str,
+                         module: &wgpu::ShaderModule,
+                         (vertex_stage, fragment_stage, write_mask): Stages,
+                         layout: &wgpu::PipelineLayout,
+                         blend: Option<wgpu::BlendState>,
+                         depth_write: bool,
+                         cull: Option<wgpu::Face>| {
+            let target = wgpu::ColorTargetState {
+                format: color_format,
+                blend,
+                write_mask,
+            };
+            let stages = (vertex_stage, fragment_stage);
+            make_into(
+                name,
+                module,
+                stages,
+                layout,
+                &[Some(target)],
+                depth_write,
+                cull,
+            )
         };
 
         let frame_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -514,6 +539,34 @@ impl TablePipeline {
             }],
         });
 
+        let make_layer = |name: &str, fragment: &'static str| {
+            make_with(
+                name,
+                &dynamic_shader,
+                ("vs_layer", fragment, wgpu::ColorWrites::COLOR),
+                &dynamic_layout,
+                // `SRCBLEND = SRC_ALPHA`, `DESTBLEND = ONE`, `BLENDOP = ADD`
+                // — the original's `EnableAlphaBlend(true)`
+                // (`RenderDevice.cpp:2497`).
+                //
+                // The source alpha is doing real work: for a lightmap it is
+                // the coverage baked into the atlas, so a lamp adds light only
+                // where the bake says it reaches. With `ONE, ONE` the whole
+                // atlas lands on every layer and ninety-six of them turn the
+                // table white.
+                Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::REPLACE,
+                }),
+                false,
+                None,
+            )
+        };
+
         Self {
             timer: None,
             clear_reflection: crate::reflection::clear_pipeline(device, color_format, samples),
@@ -598,31 +651,30 @@ impl TablePipeline {
                 true,
                 None,
             ),
-            dynamic_additive: make_with(
-                "vpw-dynamic-additive",
-                &dynamic_shader,
-                LAYER,
-                &dynamic_layout,
-                // `SRCBLEND = SRC_ALPHA`, `DESTBLEND = ONE`, `BLENDOP = ADD`
-                // — the original's `EnableAlphaBlend(true)`
-                // (`RenderDevice.cpp:2497`).
-                //
-                // The source alpha is doing real work: for a lightmap it is
-                // the coverage baked into the atlas, so a lamp adds light only
-                // where the bake says it reaches. With `ONE, ONE` the whole
-                // atlas lands on every layer and ninety-six of them turn the
-                // table white.
-                Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::SrcAlpha,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent::REPLACE,
-                }),
-                false,
-                None,
+            // The benchmark reference predates the entry point.
+            dynamic_pictured: material.contains("fn fs_pictured(").then(|| {
+                make_into(
+                    "vpw-dynamic-pictured",
+                    &dynamic_shader,
+                    ("vs_main", "fs_pictured"),
+                    &dynamic_layout,
+                    &crate::flat::PICTURE_FORMATS.map(|format| {
+                        Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })
+                    }),
+                    true,
+                    None,
+                )
+            }),
+            dynamic_additive: make_layer("vpw-dynamic-additive", "fs_layer"),
+            dynamic_additive_unshadowed: make_layer(
+                "vpw-dynamic-additive-unshadowed",
+                "fs_unshadowed_layer",
             ),
+            ball_shadows: true,
             backdrop,
             sprite,
             backdrop_layout,

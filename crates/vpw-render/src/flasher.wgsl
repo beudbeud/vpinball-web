@@ -108,12 +108,13 @@ fn fs_flasher(in : VsOut) -> @location(0) vec4<f32> {
 
     // The alpha test: a texel cut out of its picture contributes nothing,
     // neither colour nor alpha, so the blend leaves the pixel alone whichever
-    // blend it is.
+    // blend it is. Zero rather than `discard`: on a Raspberry Pi 5 a flasher
+    // that may discard costs a third of the frame rate once it covers the screen.
     if (mode < 2.0 && p1.a <= f.tests.x) {
-        discard;
+        return vec4<f32>(0.0);
     }
     if (mode == 1.0 && p2.a <= f.tests.y) {
-        discard;
+        return vec4<f32>(0.0);
     }
 
     // Mode 2 wires the flat colour straight through.
@@ -141,12 +142,23 @@ fn fs_flasher(in : VsOut) -> @location(0) vec4<f32> {
         // `if`s matches zero.
     }
 
-    // Filters combine the two alphas. Only the final zero is neutral for
-    // painted, modulated and absorb blends. Black can still attenuate.
-    if (result.a == 0.0) {
-        discard;
+    return blended(vec4<f32>(result.rgb * ball_visibility(f.shadow_light, in.world), result.a));
+}
+
+// The same for what most flashers are: one picture, and no shadows on it. They
+// cover a table several times over, and a small GPU pays for all the cases of
+// the stage above whether a flasher has them or not.
+@fragment
+fn fs_picture(in : VsOut) -> @location(0) vec4<f32> {
+    let picture = textureSample(tex_a, samp, in.uv);
+    if (picture.a <= f.tests.x) {
+        return vec4<f32>(0.0);
     }
-    result = vec4<f32>(result.rgb * ball_visibility(f.shadow_light, in.world), result.a);
+    return blended(f.color * picture);
+}
+
+// What the blend state of the flasher expects.
+fn blended(result : vec4<f32>) -> vec4<f32> {
     if (f.tests.w == 0.0) {
         // Painted over: plain alpha blend. "Need to clamp here or we get some
         // saturation artifacts on some tables."

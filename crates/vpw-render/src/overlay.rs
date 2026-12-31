@@ -35,7 +35,7 @@ impl Backdrop {
         &mut self,
         queue: &wgpu::Queue,
         viewport_aspect: f32,
-        scores: &mut ScoreOverlay,
+        scores: Option<&mut ScoreOverlay>,
         table: Option<Quad>,
     ) {
         let mut rect = vpw_table::backdrop::contain([0., 0., 1., 1.], viewport_aspect, self.aspect);
@@ -48,7 +48,9 @@ impl Backdrop {
             self.viewport_aspect = viewport_aspect;
             queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&rect));
         }
-        scores.choose_in(queue, table, rect, viewport_aspect);
+        if let Some(scores) = scores {
+            scores.choose_in(queue, table, rect, viewport_aspect);
+        }
     }
 }
 

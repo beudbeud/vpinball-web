@@ -409,9 +409,25 @@ impl TableRenderer {
     /// kept for the cabinet view, which stands you in a room and draws no
     /// picture. See [`vpw_table::backdrop`].
     fn backdrop_hides_head(&self, view: crate::camera::View) -> bool {
-        self.media_panel.is_none()
-            && self.backdrop.is_some()
-            && matches!(view, crate::camera::View::Front)
+        use crate::camera::View;
+        let (width, height) = self.gpu.size();
+        let shown = match view {
+            // A generated 3D glass owns the artwork and live score in the
+            // machine view. Keep the legacy desktop fallback for custom heads.
+            View::Front => !self.built_head,
+            // Upright there is no room for the picture beside the table.
+            View::Perspective | View::Overhead => width > height,
+            View::Cabinet => false,
+        };
+        shown && self.media_panel.is_none() && self.backdrop.is_some()
+    }
+
+    /// The backdrop, in a view that shows it.
+    fn shown_backdrop(&self) -> Option<&wgpu::BindGroup> {
+        let glass = self.backdrop.as_ref();
+        glass
+            .filter(|_| self.backdrop_hides_head(self.view))
+            .map(|glass| &glass.binding)
     }
 
     /// The score windows on the backdrop, by player, `None` for a player
@@ -538,8 +554,8 @@ impl TableRenderer {
         let table = self.framing.and_then(|(table, _)| {
             crate::camera::screen_quad(self.camera.view_projection(aspect), table.min, table.max)
         });
-        if let (Some(glass), Some(o)) = (&mut self.backdrop, &mut self.overlay) {
-            glass.layout(&self.gpu.queue, aspect, o, table);
+        if let Some(glass) = &mut self.backdrop {
+            glass.layout(&self.gpu.queue, aspect, self.overlay.as_mut(), table);
         }
     }
 
@@ -677,6 +693,7 @@ impl TableRenderer {
         prepared: &PreparedPictures,
     ) -> Option<f32> {
         let cache = self.upload_table(&scene, animated, prepared);
+        let glass_is_backdrop = scene.glass_is_backdrop;
         // A VR cabinet may own the head and have no mesh referencing the HUD glass.
         let key = vpw_table::backglass::BACKGLASS_IMAGE;
         if let Some(gpu_scene) = self.scene.as_mut()
@@ -720,7 +737,7 @@ impl TableRenderer {
             cache,
             prepared,
         ));
-        let texture = backglass?;
+        let texture = backglass.filter(|_| !glass_is_backdrop)?;
         let aspect = texture.width() as f32 / texture.height() as f32;
         let gpu = &self.gpu;
         let painter = self.ui.get_or_insert_with(|| {
@@ -915,29 +932,27 @@ impl TableRenderer {
             },
             head,
         ));
-        // A generated 3D glass owns the artwork and live score in the
-        // machine view. Keep the legacy desktop fallback for custom heads.
-        self.backdrop = if scene.built_head {
-            None
-        } else {
-            crate::backdrop_with_images(
-                &self.gpu.device,
-                &self.gpu.queue,
-                &self.pipeline,
-                scene,
-                &mut images.textures,
-            )
-        };
+        self.backdrop = crate::backdrop_with_images(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &self.pipeline,
+            scene,
+            &mut images.textures,
+        );
         // And the score on it, in the windows the scene worked out. Only with
         // a backdrop: without one the score is on the head.
-        self.overlay = self.backdrop.as_ref().map(|_| {
-            crate::overlay::ScoreOverlay::new(
-                &self.gpu.device,
-                &self.gpu.queue,
-                &self.pipeline.backdrop_layout,
-                &scene.score_windows,
-            )
-        });
+        self.overlay = self
+            .backdrop
+            .as_ref()
+            .filter(|_| !scene.built_head)
+            .map(|_| {
+                crate::overlay::ScoreOverlay::new(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    &self.pipeline.backdrop_layout,
+                    &scene.score_windows,
+                )
+            });
         self.built_head = scene.built_head;
         self.media_panel = None;
         self.head_windows = scene.head_windows.clone();
@@ -1490,6 +1505,7 @@ impl TableRenderer {
 
     /// Takes up to `budget` of the photographs the flat engine still needs.
     fn bake_flat(&mut self, aspect: f32, budget: usize) {
+        let backdrop = self.shown_backdrop().cloned();
         let head = self.draws_head();
         let Some(scene) = &self.scene else { return };
         let lighting = self.effective_lighting(&scene.lighting);
@@ -1517,6 +1533,7 @@ impl TableRenderer {
                 // photograph here, not per frame, and the photographs are
                 // what the player will look at for the rest of the session.
                 true,
+                backdrop.as_ref(),
                 budget,
             );
         }
@@ -1599,6 +1616,7 @@ impl TableRenderer {
             },
             projection,
         );
+        self.pipeline.ball_shadows = options.shadows;
         let frames = self.pipeline.set_frame(
             &self.gpu.queue,
             projection,
@@ -1634,6 +1652,12 @@ impl TableRenderer {
             .filter(|_| self.flat_on && overlay.is_none_or(|o| o.is_empty()))
             .and_then(|flat| flat.occupied(projection, self.dynamic.as_ref(), &self.flashers));
         self.post.set_occupied(occupied, self.pipeline.clear);
+        let backdrop = self.shown_backdrop().cloned();
+        let shown = backdrop
+            .is_some()
+            .then(|| self.post.scene_area(viewport.is_some()));
+        self.post
+            .set_backdrop(&self.gpu.device, &self.pipeline.backdrop_layout, backdrop);
         let smoothed = self
             .flat
             .as_ref()
@@ -1712,6 +1736,7 @@ impl TableRenderer {
                 overlay,
                 projection,
                 &frames.live,
+                shown,
             );
         } else {
             // The probe is a whole extra pass over the scene, so it is not drawn
@@ -1769,10 +1794,7 @@ impl TableRenderer {
             self.dynamic.as_ref(),
             Some(&self.lights),
             Some(&self.flashers),
-            self.backdrop
-                .as_ref()
-                .filter(|_| desktop)
-                .map(|glass| &glass.binding),
+            self.shown_backdrop(),
             self.overlay.as_ref().filter(|_| desktop),
             move |batch| batch.visible_in(head, room),
         );

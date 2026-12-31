@@ -1,4 +1,4 @@
-//! `tone_mapping.wgsl` and the `tone_map` of `post.wgsl` for a single color, so
+//! `tone_mapping.wgsl` for a single color, so
 //! that a pass can clear to it.
 
 use vpw_math::{Mat3, Vec3};

@@ -10,6 +10,7 @@
 //! gives: several at once take the process down.
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use vpin::vpx::gameitem::{dragpoint::DragPoint, flasher::Flasher};
 use vpw_math::{Mat4, Vec3};
 use vpw_render::Camera;
 use vpw_render::offscreen::Offscreen;
@@ -139,6 +140,7 @@ fn scene(window: [f32; 4]) -> Scene {
         env_image: String::new(),
         ball_decal: String::new(),
         backdrop_image: "bg".into(),
+        glass_is_backdrop: false,
         backdrop_color: [0.0; 3],
         score_windows: ScoreWindows {
             rects: vec![window],
@@ -274,4 +276,66 @@ fn a_transparent_window_leaves_the_picture_alone() {
         (inside[0] as i32 - inside[2] as i32).abs() < 20 && inside[0] > 60,
         "an empty window is the picture through it, was {inside:?}"
     );
+}
+
+#[test]
+fn a_flat_table_keeps_the_backdrop_all_around_it() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut scene = scene([0.05, 0.05, 0.4, 0.2]);
+    scene.score_windows.rects.clear();
+    // Left and right differ, so a picture in the wrong place shows.
+    let image = &mut scene.images[0];
+    let (width, height) = (image.width as usize, image.height as usize);
+    image.rgba = Some(
+        (0..width * height)
+            .flat_map(|i| [40 + (i % width * 180 / width) as u8, 128, 60, 255])
+            .collect(),
+    );
+    // Beside the floor: what is drawn live reaches further than the photograph.
+    let corner = |x: f32, y: f32| DragPoint {
+        x: TABLE * x,
+        y: TABLE * y,
+        smooth: false,
+        ..DragPoint::default()
+    };
+    let beside = Flasher {
+        name: "beside".into(),
+        alpha: 50,
+        is_visible: true,
+        color: vpin::vpx::color::Color::rgb(255, 40, 40),
+        drag_points: vec![
+            corner(1.3, 0.5),
+            corner(1.3, 0.8),
+            corner(1.6, 0.8),
+            corner(1.6, 0.5),
+        ],
+        ..Flasher::default()
+    };
+    scene
+        .flashers
+        .extend(vpw_table::flasher::build(&beside, scene.playfield));
+    assert_eq!(scene.flashers.len(), 1, "the flasher should build");
+    let gpu_scene = gpu.upload(&scene);
+    gpu.upload_flashers(&scene);
+    let camera = camera();
+    let whole = gpu.render(&gpu_scene, &camera);
+    gpu.flat_on(&gpu_scene, &camera);
+    // With bloom everything goes through the scene; without, only the table.
+    for bloom in [0.0, 0.01] {
+        gpu.set_bloom(bloom);
+        let flat = gpu.render(&gpu_scene, &camera);
+        let corner = pixel(&flat, 2, 2);
+        assert!(corner[1] > 60, "no backdrop in the corner: {corner:?}");
+        let furthest = whole
+            .iter()
+            .zip(&flat)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(furthest <= 3, "bloom {bloom}: off by {furthest}");
+    }
+    // The other tests share this device.
+    gpu.flat_off();
+    scene.flashers.clear();
+    gpu.upload_flashers(&scene);
 }

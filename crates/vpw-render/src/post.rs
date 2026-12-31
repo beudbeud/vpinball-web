@@ -216,6 +216,10 @@ pub struct Post {
     occupied: Option<[u32; 4]>,
     /// What the scene is cleared to.
     empty: wgpu::Color,
+    /// See [`Post::set_backdrop`].
+    backdrop: Option<wgpu::BindGroup>,
+    backdrop_output: Option<wgpu::RenderPipeline>,
+    output_format: wgpu::TextureFormat,
 
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -420,6 +424,9 @@ impl Post {
             smoothed: Vec::new(),
             occupied: None,
             empty: wgpu::Color::BLACK,
+            backdrop: None,
+            backdrop_output: None,
+            output_format,
             layout,
             sampler,
             uniforms,
@@ -731,6 +738,72 @@ impl Post {
         self.empty = empty;
     }
 
+    /// The picture that shows where the scene is empty.
+    pub(crate) fn set_backdrop(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        backdrop: Option<wgpu::BindGroup>,
+    ) {
+        if backdrop.is_some() && self.backdrop_output.is_none() {
+            self.backdrop_output = Some(self.make_backdrop_output(device, layout));
+        }
+        self.backdrop = backdrop;
+    }
+
+    fn make_backdrop_output(
+        &self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+    ) -> wgpu::RenderPipeline {
+        let label = Some("vpw-backdrop-output");
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label,
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("sprite.wgsl"),
+                    include_str!("tone_mapping.wgsl"),
+                    include_str!("backdrop_output.wgsl"),
+                )
+                .into(),
+            ),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label,
+            bind_group_layouts: &[Some(layout), Some(&self.layout)],
+            immediate_size: 0,
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label,
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_output"),
+                targets: &[Some(self.output_format.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    /// The pixels of the scene that reach the output. The rest of the output
+    /// gets the backdrop on its own.
+    pub(crate) fn scene_area(&self, in_viewport: bool) -> [u32; 4] {
+        self.occupied
+            .filter(|_| !in_viewport && self.occupied_output().is_some())
+            .unwrap_or([0, 0, self.hdr.width, self.hdr.height])
+    }
+
     /// The pixels of the scene whose edges are smoothed on the way out.
     pub(crate) fn set_smoothed(&mut self, areas: Vec<[u32; 4]>) {
         self.smoothed = areas;
@@ -953,8 +1026,19 @@ impl Post {
             viewport,
             clear,
         );
-        pass.set_pipeline(&self.composite);
         let bind = self.hdr_with_bloom.as_ref().expect("built on resize");
+        if let (Some(area), Some(backdrop), Some(output)) =
+            (occupied, &self.backdrop, &self.backdrop_output)
+        {
+            pass.set_pipeline(output);
+            pass.set_bind_group(0, backdrop, &[]);
+            pass.set_bind_group(1, bind, &[]);
+            for [x, y, width, height] in outside(area, self.full) {
+                pass.set_scissor_rect(x, y, width, height);
+                pass.draw(0..6, 0..1);
+            }
+        }
+        pass.set_pipeline(&self.composite);
         pass.set_bind_group(0, bind, &[]);
         if let Some([x, y, width, height]) = occupied {
             pass.set_scissor_rect(x, y, width, height);
@@ -999,6 +1083,22 @@ impl Post {
     /// The depth format the table pass uses, so callers do not have to reach
     /// into two modules for one frame.
     pub const DEPTH: wgpu::TextureFormat = DEPTH_FORMAT;
+}
+
+/// The picture around an area: above, below, left and right of it.
+fn outside(
+    [x, y, width, height]: [u32; 4],
+    (full_width, full_height): (u32, u32),
+) -> impl Iterator<Item = [u32; 4]> {
+    let (right, bottom) = (x + width, y + height);
+    [
+        [0, 0, full_width, y],
+        [0, bottom, full_width, full_height - bottom],
+        [0, y, x, height],
+        [right, y, full_width - right, height],
+    ]
+    .into_iter()
+    .filter(|[_, _, width, height]| *width > 0 && *height > 0)
 }
 
 /// Pixels of one picture on another of a different size, rounded outwards and

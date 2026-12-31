@@ -39,7 +39,8 @@ use vpw_math::glam::BVec3;
 use vpw_math::{Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
-pub(crate) use resting::Looks;
+use resting::Kind;
+pub(crate) use resting::{Looks, PICTURE_FORMATS, Resting};
 
 /// Where a layer's light comes from.
 #[derive(Clone, Copy)]
@@ -145,7 +146,8 @@ pub struct Flat {
     layer_pipeline: wgpu::RenderPipeline,
     /// The same into a picture of its own.
     sum_pipeline: wgpu::RenderPipeline,
-    resting: resting::Resting,
+    resting: Resting,
+    resting_glass: Resting,
     blit_pipeline: wgpu::RenderPipeline,
     diff_pipeline: wgpu::RenderPipeline,
     light_pipeline: wgpu::RenderPipeline,
@@ -479,7 +481,8 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             base_pipeline,
             layer_pipeline,
             sum_pipeline,
-            resting: resting::Resting::new(device, format, samples),
+            resting: Resting::new(device, format, samples, Kind::Solid),
+            resting_glass: Resting::new(device, format, samples, Kind::SeeThrough),
             blit_pipeline,
             diff_pipeline,
             light_pipeline,
@@ -501,6 +504,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         self.baked = None;
         self.studio = None;
         self.resting.forget();
+        self.resting_glass.forget();
     }
 
     /// How many layers of baked light the last frame showed from pictures.
@@ -512,7 +516,10 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
     /// How many still pieces are pictures, and whether steady lamps are summed.
     pub(crate) fn savings(&self) -> (usize, bool) {
         let summed = self.baked.as_ref().is_some_and(|b| b.steady.ready);
-        (self.resting.pictured(), summed)
+        (
+            self.resting.pictured() + self.resting_glass.pictured(),
+            summed,
+        )
     }
 
     pub(crate) fn baking(&self) -> bool {
@@ -938,6 +945,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         head: bool,
         room: bool,
         reflection: bool,
+        backdrop: Option<&wgpu::BindGroup>,
         area: [u32; 4],
     ) {
         // The transmitted-light buffer, with exactly these lamps in it.
@@ -1008,6 +1016,11 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         });
         let [x, y, width, height] = area;
         pass.set_scissor_rect(x, y, width, height);
+        if let Some(backdrop) = backdrop {
+            pass.set_pipeline(&pipeline.backdrop);
+            pass.set_bind_group(0, backdrop, &[]);
+            pass.draw(0..6, 0..1);
+        }
         pass.set_bind_group(0, &pipeline.frame_bind_group, &[]);
         pass.set_pipeline(&pipeline.opaque);
         scene.draw_filtered(&mut pass, |b| {
@@ -1051,6 +1064,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         head: bool,
         room: bool,
         reflection: bool,
+        backdrop: Option<&wgpu::BindGroup>,
         budget: usize,
     ) -> bool {
         let format = post.format();
@@ -1126,6 +1140,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
                     head,
                     room,
                     reflection,
+                    backdrop,
                     [0, 0, baked.size.0, baked.size.1],
                 );
                 // Into its keeping texture.
@@ -1277,6 +1292,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
                         head,
                         room,
                         reflection,
+                        backdrop,
                         area,
                     );
                     &self.diff_pipeline
@@ -1380,6 +1396,9 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
     /// everything that genuinely moves drawn live over it. Runs inside the
     /// caller's encoder, into the scene's HDR buffer — bloom and tone mapping
     /// pick it up from there exactly as they would a rendered frame.
+    ///
+    /// `shown` is the part of the photograph to bring back, for when there is
+    /// more to it than the table.
     #[expect(
         clippy::too_many_arguments,
         reason = "the live pieces each bring their own state"
@@ -1399,6 +1418,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         overlay: Option<&crate::overlay::ScoreOverlay>,
         camera_vp: Mat4,
         frame: &GpuFrame,
+        shown: Option<[u32; 4]>,
     ) {
         let Some(baked) = &mut self.baked else { return };
 
@@ -1442,9 +1462,18 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             &mut instances,
         );
         if let Some(dynamic) = dynamic {
-            self.resting.update(
-                device, queue, pipeline, dynamic, frame, camera_vp, baked.size,
-            );
+            for resting in [&mut self.resting, &mut self.resting_glass] {
+                resting.update(
+                    device,
+                    queue,
+                    pipeline,
+                    dynamic,
+                    frame,
+                    camera_vp,
+                    baked.size,
+                    post.transmission_view(),
+                );
+            }
         }
         if !instances.is_empty() {
             queue.write_buffer(&baked.instances, 0, bytemuck::cast_slice(&instances));
@@ -1482,7 +1511,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             ..Default::default()
         });
 
-        let [left, top, width, height] = baked.occupied;
+        let [left, top, width, height] = shown.unwrap_or(baked.occupied);
         pass.set_scissor_rect(left, top, width, height);
         // The photograph, colour and depth in one draw.
         pass.set_pipeline(&self.base_pipeline);
@@ -1527,6 +1556,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             flashers,
             |batch| head && is_live(batch),
             |piece| !baked.pictured_light[piece],
+            Some(&self.resting_glass),
         );
         // The score on the backdrop. Over the photograph whichever kind of
         // window it is: the photograph already has the table in it, and a

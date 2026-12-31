@@ -708,15 +708,11 @@ pub struct GlassArt {
 pub const ART_WIDTH: u32 = 1024;
 
 /// Finds the table's glass, if it has one. See [`GlassArt`].
-pub fn find(
-    vpx: &vpin::vpx::VPX,
-    images: &[crate::geometry::Image],
-    backdrop: &str,
-) -> Option<GlassArt> {
+pub fn find(vpx: &vpin::vpx::VPX, images: &[crate::geometry::Image]) -> Option<GlassArt> {
     use vpin::vpx::gameitem::GameItemEnum;
     let image_named = |name: &str| images.iter().find(|i| i.name.eq_ignore_ascii_case(name));
 
-    // 1. A backglass primitive's picture, lit if there is a lit one. The
+    // A backglass primitive's picture, lit if there is a lit one. The
     // biggest of them: a VR build has a `VR_Backbox_Backglass` panel wearing
     // a square of black behind the `VR_Backglass_Prim` that wears the art.
     let worn = vpx
@@ -732,18 +728,21 @@ pub fn find(
             _ => None,
         })
         .max_by_key(|i| u64::from(i.width) * u64::from(i.height));
-    if let Some(picture) = worn
-        && let Some((rgba, w, h)) = crate::backdrop::decoded(picture)
-    {
-        log::debug!("the head wears the table's own glass, \"{}\"", picture.name);
-        return Some(art_of(rgba, w, h));
-    }
+    let picture = worn?;
+    let (rgba, w, h) = crate::backdrop::decoded(picture)?;
+    log::debug!("the head wears the table's own glass, \"{}\"", picture.name);
+    Some(art_of(rgba, w, h))
+}
 
-    // 2. The desktop backdrop, one copy of it.
+/// The desktop backdrop, one copy of it, for a table without a glass.
+pub fn from_backdrop(images: &[crate::geometry::Image], backdrop: &str) -> Option<GlassArt> {
     if backdrop.is_empty() {
         return None;
     }
-    let (rgba, w, h) = image_named(backdrop).and_then(crate::backdrop::decoded)?;
+    let picture = images
+        .iter()
+        .find(|image| image.name.eq_ignore_ascii_case(backdrop))?;
+    let (rgba, w, h) = crate::backdrop::decoded(picture)?;
     let (rgba, w, h) = match crate::backdrop::repeat_width(&rgba, w, h) {
         Some(copy) => {
             log::debug!(

@@ -599,6 +599,9 @@ pub struct Scene {
     /// Empty when the table names none, or when it has switched its decals
     /// off, which is the same switch the original reads (`DECL`).
     pub backdrop_image: String,
+    /// The head wears the backdrop too, for want of a backglass. It is no
+    /// artwork to show next to the table: it belongs behind it.
+    pub glass_is_backdrop: bool,
     /// What to clear to when there is no backdrop picture. Linear, 0..1.
     pub backdrop_color: [f32; 3],
     /// Where the score is drawn on the backdrop, in player order. Empty
@@ -1031,6 +1034,7 @@ pub(crate) fn extract_with_gate_depths(
     // The glass the head wears, if the table has one, and the head shaped
     // to it. See [`crate::backglass::find`].
     let mut cabinet_panels = artwork.resolve(&images);
+    let mut glass_is_backdrop = false;
     let mut glass = build_head
         .then(|| {
             supplied_picture
@@ -1039,7 +1043,12 @@ pub(crate) fn extract_with_gate_depths(
                     let (w, h) = picture.dimensions();
                     crate::backglass::art_of(picture.into_raw(), w, h)
                 })
-                .or_else(|| crate::backglass::find(vpx, &images, &backdrop_image))
+                .or_else(|| crate::backglass::find(vpx, &images))
+                .or_else(|| {
+                    let art = crate::backglass::from_backdrop(&images, &backdrop_image);
+                    glass_is_backdrop = art.is_some();
+                    art
+                })
         })
         .flatten();
     let (head, cabinet_display) = if build_head
@@ -1240,6 +1249,7 @@ pub(crate) fn extract_with_gate_depths(
         // The table's own switch, the same one the original reads before it
         // looks the picture up at all.
         backdrop_image: backdrop_image.clone(),
+        glass_is_backdrop,
         backdrop_color: color(&g.backdrop_color),
         score_windows,
         head_windows,

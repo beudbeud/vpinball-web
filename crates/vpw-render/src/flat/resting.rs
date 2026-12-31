@@ -4,6 +4,10 @@
 //! Once a piece has kept its place and its looks for a while it is
 //! photographed, color and depth, and its picture is drawn in its place until
 //! something about it changes.
+//!
+//! Pieces that can be seen through are pictured apart from the solid ones.
+//! Their pictures carry how much they cover and how much light from behind they
+//! let through, and are drawn in their place among the other layers.
 
 use super::Flat;
 use crate::dynamic::DynamicParts;
@@ -15,8 +19,16 @@ use vpw_math::{Mat4, Vec3};
 /// between two rounds of photographs.
 const PATIENCE: u32 = 15;
 
+/// The most room there is for the pictures of one kind, in screens.
+const MOST_SCREENS: u32 = 8;
+
 /// How close a ball has to be for its shadow to show on a piece, in radii.
 const SHADOW_REACH: f32 = 4.0;
+
+/// What a see-through piece is photographed in: how it looks and how much it
+/// covers, and how much of the light behind it comes through.
+pub(crate) const PICTURE_FORMATS: [wgpu::TextureFormat; 2] =
+    [crate::post::HDR_FORMAT, wgpu::TextureFormat::Rgb10a2Unorm];
 
 /// Everything a piece looks different after.
 pub(crate) type Looks = (Mat4, u32);
@@ -43,6 +55,8 @@ struct Piece {
     looks: Option<Looks>,
     still_frames: u32,
     sprite: Option<Sprite>,
+    /// Which of the instances shows it.
+    instance: u32,
     /// A ball is close enough to darken it, which its picture cannot show.
     shadowed: bool,
 }
@@ -53,24 +67,57 @@ impl Piece {
     }
 }
 
+/// Which pieces are pictured.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Solid,
+    SeeThrough,
+}
+
+impl Kind {
+    fn looks(self, dynamic: &DynamicParts, piece: usize) -> Option<Looks> {
+        match self {
+            Self::Solid => dynamic.looks(piece),
+            Self::SeeThrough => dynamic.see_through_looks(piece),
+        }
+    }
+}
+
 struct Atlas {
+    /// The size of the screen the pictures are taken of.
     size: (u32, u32),
     color: wgpu::TextureView,
+    /// How much light from behind comes through, for see-through pieces.
+    through: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
     bind: wgpu::BindGroup,
+    /// The light from behind that `bind` reads.
+    transmission: wgpu::TextureView,
     shelves: Shelves,
     /// Pixels of slots whose piece has changed since.
     wasted: u64,
     blank: bool,
 }
 
-pub(super) struct Resting {
+impl Atlas {
+    fn clear(&mut self) {
+        self.shelves = Shelves::new(self.shelves.size);
+        self.wasted = 0;
+        self.blank = true;
+    }
+}
+
+pub(crate) struct Resting {
+    kind: Kind,
     /// `None` where the scene is multisampled, or the depth of a picture
     /// cannot be read back.
     pipeline: Option<wgpu::RenderPipeline>,
     layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
     atlas: Option<Atlas>,
+    /// How much room the atlas has, in screens. Doubles when it is full.
+    screens: u32,
     /// What the pictures were taken with: a frame without balls.
     seen_under: Option<Box<GpuFrame>>,
     pieces: Vec<Piece>,
@@ -80,7 +127,12 @@ pub(super) struct Resting {
 }
 
 impl Resting {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        kind: Kind,
+    ) -> Self {
         let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -96,8 +148,29 @@ impl Resting {
             entries: &[
                 texture(0, wgpu::TextureSampleType::Float { filterable: false }),
                 texture(1, wgpu::TextureSampleType::Depth),
+                texture(2, wgpu::TextureSampleType::Float { filterable: false }),
+                texture(3, wgpu::TextureSampleType::Float { filterable: true }),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vpw-resting-transmission"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let (stage, blend) = match kind {
+            Kind::Solid => ("fs_main", None),
+            Kind::SeeThrough => (
+                "fs_see_through",
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
+        };
         let supported = samples == 1 && device.adapter_info().backend != wgpu::Backend::Gl;
         let pipeline = supported.then(|| {
             let shader = device.create_shader_module(wgpu::include_wgsl!("resting.wgsl"));
@@ -122,10 +195,10 @@ impl Resting {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(stage),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: None,
+                        blend,
                         write_mask: wgpu::ColorWrites::COLOR,
                     })],
                     compilation_options: Default::default(),
@@ -144,10 +217,17 @@ impl Resting {
             })
         });
         Self {
+            kind,
             pipeline,
             layout,
+            sampler,
             format,
             atlas: None,
+            // Ramps and plastics overlap a lot.
+            screens: match kind {
+                Kind::Solid => 1,
+                Kind::SeeThrough => 2,
+            },
             seen_under: None,
             pieces: Vec::new(),
             frames_since_round: 0,
@@ -184,8 +264,19 @@ impl Resting {
         frame: &GpuFrame,
         camera: Mat4,
         size: (u32, u32),
+        transmission: &wgpu::TextureView,
     ) {
-        if self.pipeline.is_none() {
+        let kind = self.kind;
+        let studio = match kind {
+            Kind::Solid => Some(&pipeline.dynamic_opaque),
+            Kind::SeeThrough => pipeline.dynamic_pictured.as_ref(),
+        };
+        let Some(studio) = studio.filter(|_| self.pipeline.is_some()) else {
+            return;
+        };
+        if (0..dynamic.table_parts()).all(|piece| kind.looks(dynamic, piece).is_none()) {
+            self.forget();
+            self.sprites = 0;
             return;
         }
         let mut conditions = *frame;
@@ -194,17 +285,23 @@ impl Resting {
             self.seen_under = Some(Box::new(conditions));
             self.pieces.clear();
         }
-        if self.atlas.as_ref().is_none_or(|atlas| atlas.size != size) {
+        let holds = |atlas: &Atlas| atlas.size == size && atlas.transmission == *transmission;
+        if !self.atlas.as_ref().is_some_and(holds) {
             self.pieces.clear();
-            self.atlas = Some(self.atlas(device, size));
+            self.atlas = Some(self.atlas(device, size, transmission));
         }
-        let atlas = self.atlas.as_mut().expect("made above");
+        let mut atlas = self.atlas.as_mut().expect("made above");
 
+        if self.pieces.is_empty() {
+            atlas.clear();
+        }
         self.pieces
             .resize_with(dynamic.table_parts(), Default::default);
         for (index, piece) in self.pieces.iter_mut().enumerate() {
-            let looks = dynamic.looks(index);
-            piece.shadowed = looks.is_some() && in_reach(&frame.balls, dynamic.drawn_box(index));
+            let looks = kind.looks(dynamic, index);
+            piece.shadowed = looks.is_some()
+                && dynamic.takes_ball_shadows(index)
+                && in_reach(&frame.balls, dynamic.drawn_box(index));
             if looks.is_some() && piece.looks == looks {
                 piece.still_frames = piece.still_frames.saturating_add(1);
                 continue;
@@ -224,32 +321,31 @@ impl Resting {
                 let bounds = dynamic.drawn_box(index);
                 Flat::occupied_pixels(camera, std::iter::once(bounds), size)
             };
-            let mut taken = Vec::new();
-            let mut full = false;
-            for (index, piece) in self.pieces.iter_mut().enumerate() {
-                if due(piece) {
-                    piece.sprite = atlas.shelves.place(area(index));
-                    full |= piece.sprite.is_none();
-                    taken.extend(piece.sprite.map(|sprite| (index, sprite)));
+            let mut taken = atlas.shelves.place_all(&mut self.pieces, due, area);
+            let missing: u64 = (0..)
+                .zip(&self.pieces)
+                .filter(|(_, piece)| due(piece))
+                .map(|(index, _)| pixels(area(index)))
+                .sum();
+            let grows = self.screens < MOST_SCREENS;
+            let crowded = atlas.wasted * if grows { 4 } else { 16 } > atlas.shelves.pixels();
+            if missing != 0 && (crowded || grows) {
+                // Old pictures make room first, then a larger atlas does.
+                if crowded {
+                    atlas.clear();
+                } else {
+                    self.screens *= 2;
+                    self.atlas = Some(self.atlas(device, size, transmission));
                 }
-            }
-            // Out of room, with a good part of it taken by old pictures.
-            if full && atlas.wasted * 4 > u64::from(size.0) * u64::from(size.1) {
-                atlas.shelves = Shelves::new(size);
-                atlas.wasted = 0;
-                atlas.blank = true;
-                taken.clear();
-                for (index, piece) in self.pieces.iter_mut().enumerate() {
+                atlas = self.atlas.as_mut().expect("made above");
+                for piece in &mut self.pieces {
                     piece.sprite = None;
-                    if due(piece) {
-                        piece.sprite = atlas.shelves.place(area(index));
-                        taken.extend(piece.sprite.map(|sprite| (index, sprite)));
-                    }
                 }
+                taken = atlas.shelves.place_all(&mut self.pieces, due, area);
             }
             if !taken.is_empty() {
                 let mut encoder = device.create_command_encoder(&Default::default());
-                atlas.photograph(&mut encoder, pipeline, dynamic, &taken);
+                atlas.photograph(&mut encoder, (pipeline, studio), dynamic, &taken);
                 pipeline.write_live_frame(queue, &conditions);
                 queue.submit(Some(encoder.finish()));
                 pipeline.write_live_frame(queue, frame);
@@ -260,11 +356,14 @@ impl Resting {
 
     fn write_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32)) {
         let (width, height) = (size.0 as f32, size.1 as f32);
-        let sprites: Vec<GpuSprite> = self
-            .pieces
-            .iter()
-            .filter_map(Piece::shown_sprite)
-            .map(|Sprite { area, slot }| {
+        let shown = self.pieces.iter_mut().filter_map(|piece| {
+            let sprite = piece.shown_sprite()?;
+            Some((&mut piece.instance, sprite))
+        });
+        let sprites: Vec<GpuSprite> = (0..)
+            .zip(shown)
+            .map(|(number, (instance, Sprite { area, slot }))| {
+                *instance = number;
                 let [x, y, w, h] = area;
                 GpuSprite {
                     rect: [
@@ -295,7 +394,27 @@ impl Resting {
         queue.write_buffer(buffer, 0, bytes);
     }
 
+    /// Draws all the pictures at once.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.draw_instances(pass, std::iter::once(0..self.sprites));
+    }
+
+    /// Draws the pictures of some of the pieces, which all have to have one, in
+    /// the order they are given.
+    pub fn draw_pieces(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pieces: impl Iterator<Item = usize>,
+    ) {
+        let instances = pieces.map(|piece| self.pieces[piece].instance);
+        self.draw_instances(pass, instances.map(|instance| instance..instance + 1));
+    }
+
+    fn draw_instances(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        ranges: impl Iterator<Item = std::ops::Range<u32>>,
+    ) {
         let (Some(pipeline), Some(atlas), Some(instances)) =
             (&self.pipeline, &self.atlas, &self.instances)
         else {
@@ -307,17 +426,26 @@ impl Resting {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &atlas.bind, &[]);
         pass.set_vertex_buffer(0, instances.slice(..));
-        pass.draw(0..6, 0..self.sprites);
+        for range in ranges {
+            pass.draw(0..6, range);
+        }
     }
 
-    fn atlas(&self, device: &wgpu::Device, size: (u32, u32)) -> Atlas {
+    fn atlas(
+        &self,
+        device: &wgpu::Device,
+        size: (u32, u32),
+        transmission: &wgpu::TextureView,
+    ) -> Atlas {
+        let see_through = self.kind == Kind::SeeThrough;
+        let room = room(size, self.screens, device.limits().max_texture_dimension_2d);
         let target = |label, format| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
                     size: wgpu::Extent3d {
-                        width: size.0,
-                        height: size.1,
+                        width: room.0,
+                        height: room.1,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -330,7 +458,14 @@ impl Resting {
                 })
                 .create_view(&Default::default())
         };
-        let color = target("vpw-resting-color", self.format);
+        let color = target(
+            "vpw-resting-color",
+            match self.kind {
+                Kind::Solid => self.format,
+                Kind::SeeThrough => PICTURE_FORMATS[0],
+            },
+        );
+        let through = see_through.then(|| target("vpw-resting-through", PICTURE_FORMATS[1]));
         let depth = target("vpw-resting-depth", DEPTH_FORMAT);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vpw-resting"),
@@ -344,14 +479,30 @@ impl Resting {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(&depth),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        through.as_ref().unwrap_or(&color),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(transmission),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
             ],
         });
         Atlas {
             size,
             color,
+            through,
             depth,
             bind,
-            shelves: Shelves::new(size),
+            transmission: transmission.clone(),
+            shelves: Shelves::new(room),
             wasted: 0,
             blank: true,
         }
@@ -362,26 +513,31 @@ impl Atlas {
     fn photograph(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        pipeline: &TablePipeline,
+        (pipeline, studio): (&TablePipeline, &wgpu::RenderPipeline),
         dynamic: &DynamicParts,
         taken: &[(usize, Sprite)],
     ) {
         let blank = std::mem::take(&mut self.blank);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vpw-resting-photographs"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.color,
+        let target = |view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: if blank {
-                        wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
                     } else {
                         wgpu::LoadOp::Load
                     },
                     store: wgpu::StoreOp::Store,
                 },
-            })],
+            })
+        };
+        let targets = std::iter::once(&self.color).chain(&self.through);
+        let targets: Vec<_> = targets.map(target).collect();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vpw-resting-photographs"),
+            color_attachments: &targets,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &self.depth,
                 depth_ops: Some(wgpu::Operations {
@@ -396,7 +552,7 @@ impl Atlas {
             }),
             ..Default::default()
         });
-        pass.set_pipeline(&pipeline.dynamic_opaque);
+        pass.set_pipeline(studio);
         pass.set_bind_group(0, &pipeline.frame_bind_group, &[]);
         for &(index, Sprite { area, slot }) in taken {
             // The whole screen, moved so that the piece lands on its slot.
@@ -409,9 +565,17 @@ impl Atlas {
                 1.0,
             );
             pass.set_scissor_rect(slot[0], slot[1], area[2], area[3]);
-            dynamic.draw_filtered(&mut pass, false, |piece| piece == index);
+            dynamic.draw_layers(&mut pass, std::iter::once(index));
         }
     }
+}
+
+/// The size of a texture with room for so many screens, as far as the device
+/// goes. Never less than a screen wide, or a piece could be left without a slot.
+fn room((width, height): (u32, u32), screens: u32, largest: u32) -> (u32, u32) {
+    let tall = (height * screens).min(largest);
+    let wide = (width * height * screens).div_ceil(tall);
+    (wide.clamp(width, largest.max(width)), tall)
 }
 
 /// Whether the shadow of one of the balls can reach a box.
@@ -442,6 +606,32 @@ impl Shelves {
         }
     }
 
+    fn pixels(&self) -> u64 {
+        u64::from(self.size.0) * u64::from(self.size.1)
+    }
+
+    /// Gives a slot to each piece that is due, the tallest first: rows of
+    /// pictures of one height leave the least room between them.
+    fn place_all(
+        &mut self,
+        pieces: &mut [Piece],
+        due: impl Fn(&Piece) -> bool,
+        area: impl Fn(usize) -> [u32; 4],
+    ) -> Vec<(usize, Sprite)> {
+        let mut waiting: Vec<(usize, [u32; 4])> = (0..pieces.len())
+            .filter(|&index| due(&pieces[index]))
+            .map(|index| (index, area(index)))
+            .collect();
+        waiting.sort_by_key(|(_, area)| std::cmp::Reverse(area[3]));
+        waiting
+            .into_iter()
+            .filter_map(|(index, area)| {
+                pieces[index].sprite = self.place(area);
+                Some((index, pieces[index].sprite?))
+            })
+            .collect()
+    }
+
     fn place(&mut self, area: [u32; 4]) -> Option<Sprite> {
         let [_, _, width, height] = area;
         if width == 0 || height == 0 {
@@ -464,6 +654,27 @@ impl Shelves {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_atlas_grows_downwards_then_sideways_within_the_device() {
+        assert_eq!(room((1920, 1080), 1, 4096), (1920, 1080));
+        assert_eq!(room((1920, 1080), 2, 4096), (1920, 2160));
+        assert_eq!(room((1920, 1080), 4, 4096), (2025, 4096));
+        assert_eq!(room((1080, 1920), 4, 4096), (2025, 4096));
+        assert_eq!(room((1920, 1080), 8, 2048), (2048, 2048));
+        assert_eq!(room((3840, 2160), 1, 2048), (3840, 2048));
+    }
+
+    #[test]
+    fn pieces_of_mixed_heights_are_placed_without_wasting_rows() {
+        let mut pieces: Vec<Piece> = (0..8).map(|_| Piece::default()).collect();
+        let height = |index: usize| [40, 10][index % 2];
+        let area = |index| [0, 0, 50, height(index)];
+        // In the order they come, every row would be 40 high and take 160.
+        let taken = Shelves::new((100, 100)).place_all(&mut pieces, |_| true, area);
+        assert_eq!(taken.len(), 8);
+        assert!(pieces.iter().all(|piece| piece.sprite.is_some()));
+    }
 
     #[test]
     fn slots_fill_rows_and_never_overlap_or_leave_the_picture() {

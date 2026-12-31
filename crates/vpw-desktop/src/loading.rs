@@ -74,8 +74,6 @@ pub fn read(
                 if with_backglass && window_backglass.is_none() {
                     window_backglass = backglass::on_machine(&scene).map(LitBackglass::new);
                 }
-                // A table that models its own head shows its own artwork.
-                let scene_has_built_head = scene.built_head;
                 log::info!("table read after {:.1?}", started.elapsed());
                 let pictures = store.prepare(&mut scene);
                 memory::return_freed();
@@ -85,8 +83,8 @@ pub fn read(
                     scene,
                     embedded_rom,
                     rom,
-                    backglass_display: backglass_display.filter(|_| scene_has_built_head),
-                    head_backglass: head_backglass.filter(|_| scene_has_built_head),
+                    backglass_display,
+                    head_backglass,
                     window_backglass,
                     window_display,
                     backglass_video,

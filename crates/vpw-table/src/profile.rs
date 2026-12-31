@@ -87,7 +87,8 @@ impl ParsedTable {
         &self.vpx.gamedata.code.string
     }
 
-    /// Dresses the machine's head in a picture the host found. A table that models its own head keeps it.
+    /// Dresses the machine's head in a picture the host found. A table that
+    /// models its own head keeps it, and only the interface shows the picture.
     pub fn supply_backglass(&mut self, backglass: crate::SuppliedBackglass) {
         self.artwork.supplied_backglass = Some(backglass);
     }
@@ -514,5 +515,43 @@ mod tests {
             assert_eq!(scene.physics.profile, expected);
             assert_eq!(vpx.gamedata.gravity, VPX::default().gamedata.gravity);
         }
+    }
+
+    #[test]
+    fn a_table_with_its_own_head_still_offers_the_supplied_backglass() {
+        let mut table = VPX::default();
+        table.gamedata.right = 1000.0;
+        table.gamedata.bottom = 2000.0;
+        table
+            .gameitems
+            .push(vpin::vpx::gameitem::GameItemEnum::Wall(
+                vpin::vpx::gameitem::wall::Wall {
+                    height_top: 3000.0,
+                    is_top_bottom_visible: true,
+                    is_side_visible: true,
+                    drag_points: [(0.0, -50.0), (1000.0, -50.0), (1000.0, -10.0), (0.0, -10.0)]
+                        .map(|(x, y)| vpin::vpx::gameitem::dragpoint::DragPoint {
+                            x,
+                            y,
+                            ..Default::default()
+                        })
+                        .to_vec(),
+                    ..Default::default()
+                },
+            ));
+        table.gamedata.gameitems_size = 1;
+        let bytes = vpin::vpx::to_bytes(&table).unwrap();
+        let mut parsed = ParsedTable::from_bytes(&bytes).unwrap();
+        parsed.supply_backglass(crate::SuppliedBackglass {
+            picture: image::RgbaImage::new(40, 30),
+            display: Some([0.25, 0.75, 0.5, 0.125]),
+        });
+        let (_, scene, _) = parsed.into_player_scene();
+        assert!(!scene.built_head);
+        let name = crate::backglass::BACKGLASS_IMAGE;
+        let picture = scene.image(name).unwrap();
+        assert!(picture.redrawn);
+        assert_eq!((picture.width, picture.height), (40, 30));
+        assert!(scene.meshes.iter().all(|mesh| mesh.image != name));
     }
 }

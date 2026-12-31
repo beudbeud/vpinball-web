@@ -1027,7 +1027,7 @@ pub(crate) fn extract_with_gate_depths(
     } else {
         String::new()
     };
-    let (supplied_picture, supplied_display) = artwork
+    let (mut supplied_picture, supplied_display) = artwork
         .supplied_backglass
         .take()
         .map_or((None, None), |glass| (Some(glass.picture), glass.display));
@@ -1038,6 +1038,7 @@ pub(crate) fn extract_with_gate_depths(
     let mut glass = build_head
         .then(|| {
             supplied_picture
+                .take()
                 .or_else(|| cabinet_panels.remove(&crate::launcher::artwork::Surface::Backglass))
                 .map(|picture| {
                     let (w, h) = picture.dimensions();
@@ -1183,6 +1184,20 @@ pub(crate) fn extract_with_gate_depths(
                 });
             }
         }
+    } else if let Some(picture) = supplied_picture {
+        // No mesh wears it, but the interface shows it in place of the glass
+        // of the table's own head, which nothing lights.
+        let (width, height) = picture.dimensions();
+        images.push(Image {
+            name: crate::backglass::BACKGLASS_IMAGE.into(),
+            encoded: None,
+            rgba: Some(picture.into_raw()),
+            width,
+            height,
+            alpha_test: -1.0,
+            has_alpha: false,
+            redrawn: true,
+        });
     }
 
     // And the surfaces the score is drawn on. Empty to start, because what

@@ -112,9 +112,15 @@ struct Part {
     material: wgpu::BindGroup,
     material_transparent: bool,
     transparency_by_alpha: [bool; 2],
+    /// Folded, as scripts write it any way they like.
+    material_name: String,
+    inputs: vpw_table::geometry::ShaderInputs,
+    /// The script changes its opacity during play.
+    fades: bool,
     image: String,
-    /// Told from its image, tint and appearance: the same again when a script
-    /// puts back what it had changed.
+    image_translucent: bool,
+    /// Told from its image, material, tint and appearance: the same again when a
+    /// script puts back what it had changed. Leaves out [`Part::fade`].
     surface: u64,
     appearance: [f32; 2],
     tint: [f32; 3],
@@ -148,12 +154,54 @@ struct Part {
 }
 
 impl Part {
+    /// How much there is of a piece whose picture shows it whole and is weighed
+    /// by this, so that a fade does not take a new one for every step. Only
+    /// where the edges do not become more opaque than the rest, and as long as
+    /// it fades only nearly right where the piece covers itself.
+    fn fade(&self) -> Option<f32> {
+        let even = self.inputs.edge_alpha == 0.0 && self.inputs.alpha < 1.0;
+        (self.fades && even).then_some(self.inputs.alpha)
+    }
+
+    /// Everything a piece looks different after.
+    fn looks(&self) -> crate::flat::Looks {
+        let fade = self.fade().map_or(0, f32::to_bits);
+        (self.written, self.surface ^ u64::from(fade))
+    }
+
+    fn refresh_transparency(&mut self) {
+        self.material_transparent = self.transparency_by_alpha[usize::from(self.image_translucent)];
+        self.transparent = self.primitive_depth_mask == Some(false)
+            || self.material_transparent
+            || self.appearance[1] != 0.0;
+    }
+
     fn note_surface(&mut self) {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
         self.image.to_ascii_lowercase().hash(&mut hasher);
         self.tint.map(f32::to_bits).hash(&mut hasher);
         self.appearance.map(f32::to_bits).hash(&mut hasher);
+        let look = &self.inputs;
+        let rows = [look.base_color, look.glossy_color, look.clearcoat];
+        rows.map(|row| row.map(f32::to_bits)).hash(&mut hasher);
+        let alpha = if self.fade().is_some() {
+            -1.0
+        } else {
+            look.alpha
+        };
+        [
+            alpha,
+            look.glossy_image_lerp,
+            look.glossy_power,
+            look.wrap_lighting,
+            look.edge,
+            look.edge_alpha,
+            look.thickness,
+        ]
+        .map(f32::to_bits)
+        .hash(&mut hasher);
+        look.is_metal.hash(&mut hasher);
         self.surface = hasher.finish();
     }
 }
@@ -328,7 +376,11 @@ impl DynamicParts {
                     material_transparent: transparent,
                     transparency_by_alpha: [false, true]
                         .map(|alpha| material.is_some_and(|m| m.is_transparent(alpha))),
+                    material_name: material.map_or_else(String::new, |m| m.name.clone()),
+                    inputs: material.map(Material::shader_inputs).unwrap_or_default(),
                     image: mesh.image.clone(),
+                    fades: false,
+                    image_translucent: with_alpha,
                     surface: 0,
                     appearance: [disable_lighting, 0.0],
                     tint: [1.0; 3],
@@ -530,11 +582,11 @@ impl DynamicParts {
     pub(crate) fn looks(&self, index: usize) -> Option<crate::flat::Looks> {
         let part = &self.parts[index];
         let solid = part.visible && !part.transparent && part.layer.is_none();
-        (solid && part.index_count != 0).then_some((part.written, part.surface))
+        (solid && part.index_count != 0).then(|| part.looks())
     }
 
     /// The same for one that can be seen through and still hides what is drawn
-    /// after it behind it.
+    /// after it behind it. Its picture shows it whole, see [`Self::fade`].
     pub(crate) fn see_through_looks(&self, index: usize) -> Option<crate::flat::Looks> {
         let part = &self.parts[index];
         let glass = part.transparent && part.primitive_depth_mask == Some(true);
@@ -542,12 +594,17 @@ impl DynamicParts {
         (glass && drawn).then_some((part.written, part.surface))
     }
 
+    /// How much of its picture a piece shows.
+    pub(crate) fn fade(&self, index: usize) -> f32 {
+        self.parts[index].fade().unwrap_or(1.0)
+    }
+
     /// The same for whatever is drawn among the layers over the table, light and
     /// all.
     pub(crate) fn layer_drawn(&self, index: usize) -> Option<crate::flat::Looks> {
         let part = &self.parts[index];
         let shows = part.layer.as_ref().is_none_or(LightLayer::contributes);
-        (part.visible && part.index_count != 0 && shows).then_some((part.written, part.surface))
+        (part.visible && part.index_count != 0 && shows).then(|| part.looks())
     }
 
     /// Whether a ball between this piece and its lamp shows on it.
@@ -646,7 +703,7 @@ impl DynamicParts {
             let state = (self.reflects(i) && p.visible && p.index_count != 0).then(|| {
                 (
                     p.written,
-                    p.surface
+                    p.looks().1
                         ^ u64::from(p.layer.as_ref().map_or(0, |layer| layer.written.to_bits())),
                 )
             });
@@ -685,10 +742,8 @@ impl DynamicParts {
             return;
         }
         let alpha = picture.as_ref().is_some_and(|p| p.translucent);
-        part.material_transparent = part.transparency_by_alpha[usize::from(alpha)];
-        part.transparent = part.primitive_depth_mask == Some(false)
-            || part.material_transparent
-            || part.appearance[1] != 0.0;
+        part.image_translucent = alpha;
+        part.refresh_transparency();
         let textured = f32::from(picture.is_some());
         let threshold = picture.map_or(-1.0, |p| p.alpha_test);
         self.materials.update(index, |data| {
@@ -739,6 +794,24 @@ impl DynamicParts {
         }
     }
 
+    /// Gives a material the script rewrote to the pieces made of it.
+    pub fn set_material(&mut self, material: &Material) {
+        let inputs = material.shader_inputs();
+        for (index, part) in self.parts.iter_mut().enumerate() {
+            if part.layer.is_some() || !part.material_name.eq_ignore_ascii_case(&material.name) {
+                continue;
+            }
+            part.fades |= part.inputs.alpha != inputs.alpha;
+            part.inputs = inputs;
+            part.transparency_by_alpha = [false, true].map(|alpha| material.is_transparent(alpha));
+            part.refresh_transparency();
+            part.note_surface();
+            let whole = part.fade().is_some();
+            self.materials
+                .update(index, |data| data.set_material(&inputs, whole));
+        }
+    }
+
     /// The original multiplies the final shaded alpha by the primitive's
     /// percentage. This stays independent of the texture cutout threshold.
     pub fn set_part_appearance(&mut self, index: usize, opacity: f32, lighting: f32) {
@@ -756,9 +829,7 @@ impl DynamicParts {
         }
         part.appearance = appearance;
         part.note_surface();
-        part.transparent = part.primitive_depth_mask == Some(false)
-            || part.material_transparent
-            || appearance[1] != 0.0;
+        part.refresh_transparency();
         self.materials
             .update(index, |data| data.blend[..2].copy_from_slice(&appearance));
     }

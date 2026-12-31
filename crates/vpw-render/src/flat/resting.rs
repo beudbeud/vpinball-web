@@ -48,6 +48,7 @@ struct GpuSprite {
     rect: [f32; 4],
     /// From a pixel of the screen to the one of the atlas.
     offset: [i32; 2],
+    fade: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -193,10 +194,9 @@ impl Resting {
         };
         let shader = supported(device, samples)
             .then(|| device.create_shader_module(wgpu::include_wgsl!("resting.wgsl")));
-        let make =
-            |stage: &str, targets: &[Option<wgpu::ColorTargetState>]| {
-                let shader = shader.as_ref()?;
-                Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make = |stage: &str, targets: &[Option<wgpu::ColorTargetState>]| {
+            let shader = shader.as_ref()?;
+            Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("vpw-resting"),
                 layout: Some(
                     &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -211,7 +211,7 @@ impl Resting {
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<GpuSprite>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Sint32x2],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Sint32x2, 2 => Float32],
                     })],
                     compilation_options: Default::default(),
                 },
@@ -233,7 +233,7 @@ impl Resting {
                 multiview_mask: None,
                 cache: None,
             }))
-            };
+        };
         let pipeline = make(
             stage,
             &[Some(wgpu::ColorTargetState {
@@ -424,18 +424,25 @@ impl Resting {
                 pipeline.write_live_frame(queue, frame);
             }
         }
-        self.write_instances(device, queue, size);
+        self.write_instances(device, queue, dynamic, size);
     }
 
-    fn write_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32)) {
+    fn write_instances(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dynamic: &DynamicParts,
+        size: (u32, u32),
+    ) {
         let (width, height) = (size.0 as f32, size.1 as f32);
-        let shown = self.pieces.iter_mut().filter_map(|piece| {
+        let pieces = self.pieces.iter_mut().enumerate();
+        let shown = pieces.filter_map(|(index, piece)| {
             let sprite = piece.shown_sprite()?;
-            Some((&mut piece.instance, sprite))
+            Some((&mut piece.instance, sprite, dynamic.fade(index)))
         });
         let sprites: Vec<GpuSprite> = (0..)
             .zip(shown)
-            .map(|(number, (instance, Sprite { area, slot }))| {
+            .map(|(number, (instance, Sprite { area, slot }, fade))| {
                 *instance = number;
                 let [x, y, w, h] = area;
                 GpuSprite {
@@ -446,6 +453,7 @@ impl Resting {
                         1.0 - (y + h) as f32 / height * 2.0,
                     ],
                     offset: [slot[0] as i32 - x as i32, slot[1] as i32 - y as i32],
+                    fade,
                 }
             })
             .collect();

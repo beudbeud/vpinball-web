@@ -47,7 +47,7 @@ mod table_music;
 pub mod telemetry;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use vpw_physics::ball::Ball;
@@ -56,7 +56,7 @@ use vpw_physics::engine::{Engine, Event, Shape};
 use vpw_physics::trigger::Crossing;
 use vpw_table::animation::AnimatedPart;
 use vpw_table::controls::{Action, Controls};
-use vpw_table::geometry::Scene;
+use vpw_table::geometry::{Material, Scene};
 use vpw_table::physics::Button;
 use vpw_vbscript::error::Result as VbResult;
 use vpw_vbscript::instance::{MAX_NAME, folded_name};
@@ -415,7 +415,10 @@ pub struct GameState {
     /// leave the gloss and the thickness where the table's author put them.
     pub tints: RefCell<HashMap<String, [f32; 3]>>,
     /// Materials the script rewrote with `UpdateMaterial`, by folded name.
-    materials: RefCell<HashMap<String, MaterialChange>>,
+    materials: RefCell<HashMap<String, Material>>,
+    /// The folded names of those that look different since the renderer last
+    /// asked. See [`Game::take_material_changes`].
+    changed_materials: RefCell<BTreeSet<String>>,
     /// Every material as the table's author left it, by folded name. What
     /// `GetMaterial` answers with, once the script's own changes are laid over
     /// it. Taken at load, before a line of script has run, because that is the
@@ -424,6 +427,19 @@ pub struct GameState {
 }
 
 impl GameState {
+    /// A material as the script has left it, by its folded name: a repaint goes
+    /// over what the author made, and a wholesale rewrite over both.
+    fn material_look(&self, name: &str) -> Option<Material> {
+        if let Some(rewritten) = self.materials.borrow().get(name) {
+            return Some(rewritten.clone());
+        }
+        let mut look = self.authored.get(name)?.look.clone();
+        if let Some(tint) = self.tints.borrow().get(name) {
+            look.base_color = *tint;
+        }
+        Some(look)
+    }
+
     /// The `Controller`, built on first use.
     fn controller(&self) -> Rc<Controller> {
         self.controller
@@ -474,20 +490,7 @@ impl Game {
                 (
                     m.name.to_lowercase(),
                     Authored {
-                        look: MaterialChange {
-                            wrap_lighting: m.wrap_lighting,
-                            roughness: m.roughness,
-                            glossy_image_lerp: m.glossy_image_lerp,
-                            thickness: m.thickness,
-                            edge: m.edge,
-                            edge_alpha: m.edge_alpha,
-                            opacity: m.opacity,
-                            base_color: m.base_color,
-                            glossy_color: m.glossy_color,
-                            clearcoat_color: m.clearcoat_color,
-                            is_metal: m.is_metal,
-                            opacity_active: m.opacity_active,
-                        },
+                        look: m.clone(),
                         elasticity,
                         elasticity_falloff,
                         friction,
@@ -559,6 +562,7 @@ impl Game {
             controller: RefCell::new(controller),
             values: RefCell::new(HashMap::new()),
             materials: RefCell::new(HashMap::new()),
+            changed_materials: Default::default(),
             authored,
         });
 
@@ -878,9 +882,8 @@ impl Game {
     /// is the window where a material can still be changed: after the upload
     /// each one is a bind group on the GPU and a change would have to go back
     /// up. Almost every call is in that window — a table tunes its materials
-    /// while setting itself up — and one made later is recorded and takes
-    /// effect nowhere, which is the honest half-measure and better than the
-    /// script stopping at the call.
+    /// while setting itself up. One made later reaches the pieces that can
+    /// move through [`Self::take_material_changes`], and nothing else.
     pub fn apply_material_changes(&self, scene: &mut Scene) {
         let changes = self.state.materials.borrow();
         let tints = self.state.tints.borrow();
@@ -899,19 +902,20 @@ impl Game {
             let Some(c) = changes.get(&m.name.to_lowercase()) else {
                 continue;
             };
-            m.wrap_lighting = c.wrap_lighting;
-            m.roughness = c.roughness;
-            m.glossy_image_lerp = c.glossy_image_lerp;
-            m.thickness = c.thickness;
-            m.edge = c.edge;
-            m.edge_alpha = c.edge_alpha;
-            m.opacity = c.opacity;
-            m.base_color = c.base_color;
-            m.glossy_color = c.glossy_color;
-            m.clearcoat_color = c.clearcoat_color;
-            m.is_metal = c.is_metal;
-            m.opacity_active = c.opacity_active;
+            *m = Material {
+                name: std::mem::take(&mut m.name),
+                ..c.clone()
+            };
         }
+    }
+
+    /// The materials that look different since the last call, as they are now.
+    pub fn take_material_changes(&self) -> Vec<Material> {
+        let changed = self.state.changed_materials.take();
+        let looks = changed.iter();
+        looks
+            .filter_map(|name| self.state.material_look(name))
+            .collect()
     }
 
     /// The emulated ROM board, for a host that wants to draw the score.
@@ -2943,49 +2947,32 @@ impl Object for UpdateMaterial {
             ])
         };
         let boolean = |i: usize| args.get(i).is_some_and(|v| v.to_bool().unwrap_or(false));
-        self.state.materials.borrow_mut().insert(
-            name,
-            MaterialChange {
-                wrap_lighting: n(1)?,
-                roughness: n(2)?,
-                glossy_image_lerp: n(3)?,
-                thickness: n(4)?,
-                edge: n(5)?,
-                edge_alpha: n(6)?,
-                opacity: n(7)?,
-                base_color: colour(8)?,
-                glossy_color: colour(9)?,
-                clearcoat_color: colour(10)?,
-                is_metal: boolean(11),
-                opacity_active: boolean(12),
-            },
-        );
+        let look = Material {
+            name: name.clone(),
+            wrap_lighting: n(1)?,
+            roughness: n(2)?,
+            glossy_image_lerp: n(3)?,
+            thickness: n(4)?,
+            edge: n(5)?,
+            edge_alpha: n(6)?,
+            opacity: n(7)?,
+            base_color: colour(8)?,
+            glossy_color: colour(9)?,
+            clearcoat_color: colour(10)?,
+            is_metal: boolean(11),
+            opacity_active: boolean(12),
+        };
+        self.state.materials.borrow_mut().insert(name.clone(), look);
+        self.state.changed_materials.borrow_mut().insert(name);
         Ok(Value::Empty)
     }
 }
 
-/// What one `UpdateMaterial` call asked for.
-#[derive(Debug, Clone, Copy)]
-struct MaterialChange {
-    wrap_lighting: f32,
-    roughness: f32,
-    glossy_image_lerp: f32,
-    thickness: f32,
-    edge: f32,
-    edge_alpha: f32,
-    opacity: f32,
-    base_color: [f32; 3],
-    glossy_color: [f32; 3],
-    clearcoat_color: [f32; 3],
-    is_metal: bool,
-    opacity_active: bool,
-}
-
 /// A material as the table's author left it: the twelve numbers that describe
 /// how it looks and the four that describe how it bounces.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Authored {
-    look: MaterialChange,
+    look: Material,
     elasticity: f32,
     elasticity_falloff: f32,
     friction: f32,
@@ -3038,16 +3025,7 @@ impl GetMaterial {
             ));
         };
 
-        // What the script has done to it since. The same order as
-        // [`Game::apply_material_changes`]: a repaint goes on first, a
-        // wholesale rewrite wins over it.
-        let mut look = m.look;
-        if let Some(tint) = self.state.tints.borrow().get(&name) {
-            look.base_color = *tint;
-        }
-        if let Some(change) = self.state.materials.borrow().get(&name) {
-            look = *change;
-        }
+        let look = self.state.material_look(&name).expect("found above");
 
         let out: Vec<Value> = if self.physics_only {
             vec![
@@ -3113,7 +3091,7 @@ fn pack(c: [f32; 3]) -> i32 {
 /// `MaterialColor(name, colour)`: repaint one material and change nothing
 /// else about it.
 ///
-/// Which is why it does not go through [`MaterialChange`]. That record is a
+/// Which is why it does not go through [`GameState::materials`]. Such a record is a
 /// material's *whole* appearance, and filling one in from a single colour
 /// would hand back a rubber with no gloss and no thickness. A repaint is kept
 /// on its own and laid over whatever the table was authored with.
@@ -3143,6 +3121,8 @@ impl Object for MaterialColor {
         // If the script has already rewritten this material wholesale, the
         // repaint belongs in that record; otherwise it is a tint of its own,
         // and everything else about the material stays as authored.
+        let changed = &self.state.changed_materials;
+        changed.borrow_mut().insert(name.clone());
         if let Some(existing) = self.state.materials.borrow_mut().get_mut(&name) {
             existing.base_color = colour;
             return Ok(Value::Empty);

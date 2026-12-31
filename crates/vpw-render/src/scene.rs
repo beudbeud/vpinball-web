@@ -69,7 +69,8 @@ pub struct GpuMaterial {
     /// [`vpw_table::geometry::Mesh::disable_lighting`]. y = primitive transparency,
     /// z = blocked transmission from below.
     pub blend: [f32; 4],
-    /// VPX staticColor_Alpha RGB, separate from the BRDF inputs.
+    /// VPX staticColor_Alpha RGB, separate from the BRDF inputs. a = 0 where a
+    /// picture shows the piece whole, whatever its opacity.
     pub tint: [f32; 4],
     pub shadow_light: [f32; 4],
 }
@@ -87,6 +88,18 @@ impl GpuMaterial {
         if light[3] > 0.0 {
             self.shadow_light = light;
         }
+    }
+
+    /// What the script made of the material, leaving alone what the piece and
+    /// its image say.
+    pub(crate) fn set_material(&mut self, inputs: &vpw_table::geometry::ShaderInputs, whole: bool) {
+        let new = Self::from_inputs(inputs, self.flags[0] != 0.0, self.extra[2]);
+        self.base_color = new.base_color;
+        self.glossy = new.glossy;
+        self.clearcoat = new.clearcoat;
+        self.flags = new.flags;
+        self.extra[..2].copy_from_slice(&new.extra[..2]);
+        self.tint[3] = if whole { 0.0 } else { 1.0 };
     }
 
     /// Builds the block from what `Material::shader_inputs` resolves.

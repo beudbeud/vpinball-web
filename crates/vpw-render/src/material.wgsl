@@ -430,7 +430,13 @@ fn shade_surface(in : VsOut, read_only_depth : bool, pictured : bool) -> vec4<f3
     }
 
     // `pixel.a *= cBase_Alpha.a` (`BasicShader.hlsl:368`).
-    var alpha = material.base_color.a * texel.a;
+    var opacity = material.base_color.a;
+    if (pictured && material.tint.a == 0.0) {
+        // Its picture is weighed by the opacity instead, see `Part::fade`. Not
+        // quite one, which would let no light through.
+        opacity = 0.9999;
+    }
+    var alpha = opacity * texel.a;
     let albedo = vec4<f32>(material.base_color.rgb * texel.rgb, alpha);
 
     var n = normalize(in.normal);

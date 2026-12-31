@@ -577,6 +577,64 @@ fn glass_looks_the_same_from_a_picture() {
     }
 }
 
+/// A table fades its lit plastics in and out by their opacity, a little in
+/// every frame.
+#[test]
+fn a_fading_piece_needs_no_new_pictures() {
+    let _others = gpu();
+    let gpu = pollster::block_on(Offscreen::with_samples(W, H, Some(1)));
+    let Ok(mut gpu) = gpu else { return };
+    let mut scene = floor_with_lamp();
+    scene.lights[0].falloff_radius = 700.0;
+    let mut plastic = scene.materials[0].clone();
+    plastic.name = "Plastic".into();
+    plastic.base_color = [0.7, 0.3, 0.2];
+    plastic.edge_alpha = 0.0;
+    plastic.opacity_active = true;
+    plastic.opacity = 1.0;
+    scene.materials.push(plastic.clone());
+    let camera = top_down();
+    let uploaded = gpu.upload(&scene);
+    gpu.upload_lights(&scene);
+    // Flat, so that it never covers itself.
+    let mut part = toy(Vec3::new(20.0, 30.0, 150.0));
+    let sheet = vpw_table::ball::shadow_mesh();
+    (part.mesh.vertices, part.mesh.indices) = (sheet.vertices, sheet.indices);
+    part.mesh.material = plastic.name.clone();
+    part.anim = vpw_table::animation::Animation::Primitive {
+        index: 0,
+        origin_z: 0.0,
+        depth_mask: true,
+        lamp_index: None,
+    };
+    gpu.upload_dynamic(&scene, &[part]);
+    gpu.set_bloom(0.0);
+    gpu.flat_on(&uploaded, &camera);
+    let mut show = |opacity: f32, frames: usize| {
+        plastic.opacity = opacity;
+        let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+        dynamic.set_material(&plastic);
+        for _ in 1..frames {
+            gpu.render(&uploaded, &camera);
+        }
+        let picture = gpu.render(&uploaded, &camera);
+        (picture, gpu.flat_savings().0)
+    };
+    const STEPS: [f32; 5] = [1.0, 0.85, 0.5, 0.15, 0.0];
+    // Moving on before anything is pictured.
+    let live = STEPS.map(|opacity| show(opacity, 1).0);
+    let gone = mean_diff(&live[0], &live[4]);
+    assert!(gone > 0.5, "the fade has to show: {gone:.3}");
+    show(0.7, 60);
+    for (opacity, live) in STEPS[1..].iter().zip(&live[1..]) {
+        let (faded, pictured) = show(*opacity, 1);
+        assert_eq!(pictured, 1, "{opacity} is drawn from the picture");
+        let worst = worst_diff(live, &faded);
+        println!("{opacity}: {worst}");
+        assert!(worst <= 2, "{opacity}: {worst}");
+    }
+}
+
 /// A square with nothing but a color, standing over the floor.
 fn flasher(
     [left, top, right, bottom]: [f32; 4],
@@ -692,7 +750,12 @@ fn still_layers_look_the_same_merged() {
             dynamic.set_part_transform(piece, toy_place(at));
         }
     };
-    let changes: [(&str, Change<'_>); 8] = [
+    let faded = |opacity: f32| {
+        let mut material = scene.materials[1].clone();
+        material.opacity = opacity;
+        material
+    };
+    let changes: [(&str, Change<'_>); 10] = [
         ("nothing", &|_, _| ()),
         ("the lamp goes out", &|gpu, on| {
             gpu.lights.set_state(0, if on { 0.0 } else { 1.0 }, 1.0);
@@ -709,6 +772,18 @@ fn still_layers_look_the_same_merged() {
         ("a glass is hidden", &|gpu, on| {
             let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
             dynamic.set_part_visible(0, !on);
+        }),
+        ("the glass fades", &|gpu, on| {
+            let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+            dynamic.set_material(&faded(if on { 0.15 } else { 0.5 }));
+        }),
+        ("the glass gets another color", &|gpu, on| {
+            let mut material = faded(0.5);
+            if on {
+                material.base_color = [0.1, 0.8, 0.3];
+            }
+            let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+            dynamic.set_material(&material);
         }),
         ("a flasher is dimmed", &flash(2, 20.0)),
         ("a flasher goes out", &flash(3, 0.0)),

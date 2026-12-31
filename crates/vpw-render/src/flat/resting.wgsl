@@ -14,6 +14,8 @@ struct RestingIn {
     // Left, top, right and bottom in clip space.
     @location(0) rect   : vec4<f32>,
     @location(1) offset : vec2<i32>,
+    // How much of a see-through piece there is.
+    @location(2) fade   : f32,
 };
 
 struct RestingOut {
@@ -21,6 +23,7 @@ struct RestingOut {
     @location(0) @interpolate(flat) offset : vec2<i32>,
     // Where on the screen.
     @location(1) uv : vec2<f32>,
+    @location(2) @interpolate(flat) fade : f32,
 };
 
 struct Pixel {
@@ -36,6 +39,7 @@ fn vs_main(in : RestingIn) -> RestingOut {
     out.clip = vec4<f32>(select(in.rect.x, in.rect.z, right),
                          select(in.rect.y, in.rect.w, low), 0.0, 1.0);
     out.offset = in.offset;
+    out.fade = in.fade;
     out.uv = out.clip.xy * vec2<f32>(0.5, -0.5) + 0.5;
     return out;
 }
@@ -68,8 +72,8 @@ fn fs_merge(in : RestingOut) -> Merged {
     if (out.depth >= 1.0) {
         discard;
     }
-    out.color = textureLoad(color, at, 0);
-    out.through = vec4<f32>(textureLoad(through, at, 0).rgb, out.color.a);
+    out.color = textureLoad(color, at, 0) * in.fade;
+    out.through = vec4<f32>(textureLoad(through, at, 0).rgb * in.fade, out.color.a);
     out.kept = vec4<f32>(0.0, 0.0, 0.0, out.color.a);
     return out;
 }
@@ -84,7 +88,7 @@ fn fs_see_through(in : RestingOut) -> Pixel {
         discard;
     }
     let light = textureSampleLevel(transmitted, transmitted_samp, in.uv, 0.0).rgb;
-    out.color = textureLoad(color, at, 0)
-        + vec4<f32>(textureLoad(through, at, 0).rgb * light, 0.0);
+    out.color = in.fade * (textureLoad(color, at, 0)
+        + vec4<f32>(textureLoad(through, at, 0).rgb * light, 0.0));
     return out;
 }

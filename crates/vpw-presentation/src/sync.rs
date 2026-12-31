@@ -63,6 +63,9 @@ pub fn sync(table: &mut Game, renderer: &mut TableRenderer, dt_ms: f32) {
         return;
     };
 
+    for material in table.take_material_changes() {
+        dynamic.set_material(&material);
+    }
     for i in 0..table.parts().len() {
         if let Some(appearance) = table.part_appearance(i) {
             dynamic.set_part_tint(i, appearance.tint);

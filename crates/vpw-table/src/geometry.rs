@@ -230,7 +230,7 @@ impl Bounds {
 /// (`renderer/Shader.cpp:790`). The values are stored **as they come**: the
 /// conversion into what the shader expects happens in a single place
 /// ([`Material::shader_inputs`]), which is the port of that function.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Material {
     pub name: String,
     /// Diffuse color, linear, 0..1.

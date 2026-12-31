@@ -58,6 +58,31 @@ fn flex_scene_positions_use_script_arithmetic_and_timer_wraps_at_midnight() {
 }
 
 #[test]
+fn material_changes_during_play_reach_the_renderer_once() {
+    let mut game = game(
+        r#"
+        Sub Table1_Init()
+            UpdateMaterial "Lit Plastic",0,0,0,0,0,0,1,RGB(255,255,255),0,0,False,True,0,0,0,0
+        End Sub
+        Sub Table1_KeyDown(key)
+            UpdateMaterial "Lit Plastic",0,0,0,0,0,0,0.25,RGB(255,0,0),0,0,False,True,0,0,0,0
+            MaterialColor "Lit Plastic", RGB(0,0,255)
+        End Sub
+    "#,
+    );
+    game.start().unwrap();
+    assert_eq!(game.take_material_changes()[0].opacity, 1.0);
+    assert!(game.take_material_changes().is_empty());
+    game.key("KeyZ", true);
+    let changes = game.take_material_changes();
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].name.eq_ignore_ascii_case("lit plastic"));
+    assert_eq!(changes[0].opacity, 0.25);
+    assert_eq!(changes[0].base_color, [0.0, 0.0, 1.0]);
+    assert!(game.take_material_changes().is_empty());
+}
+
+#[test]
 fn table_sound_volume_round_trips_independently_of_output_faders() {
     let mut game = game(
         r#"

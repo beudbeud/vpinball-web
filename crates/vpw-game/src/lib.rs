@@ -50,7 +50,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use vpw_math::Vec3;
 use vpw_physics::ball::Ball;
 use vpw_physics::constants::{DEFAULT_BALL_SIZE, PHYSICS_STEPTIME_S};
 use vpw_physics::engine::{Engine, Event, Shape};
@@ -1755,8 +1754,27 @@ impl Game {
         }
     }
 
+    /// Serves the ball a table starts with, unless something else does: a
+    /// running machine, or a script with a trough of its own. Captive balls
+    /// that `Init` created stay as well.
+    pub fn serve_first_ball(&mut self, script_serves_balls: bool) {
+        let empty = self.engine.borrow().balls.is_empty();
+        if empty && !script_serves_balls && !self.machine().is_running() {
+            self.new_ball();
+        }
+    }
+
     /// Puts a ball in front of the plunger and clears any tilt.
+    ///
+    /// A table without a plunger serves its balls from its script and keeps
+    /// the ones it has: anywhere else a new one could land outside the walls
+    /// and roll away for good.
     pub fn new_ball(&mut self) {
+        let start = self.controls.plunger().and_then(|plunger| {
+            let engine = self.engine.borrow();
+            vpw_table::controls::ball_start_point(&engine, plunger, self.ball_radius)
+        });
+        let Some(start) = start else { return };
         let mut engine = self.engine.borrow_mut();
         // Clear kicker and trigger occupancy before reusing ball index zero.
         for index in (0..engine.balls.len()).rev() {
@@ -1766,17 +1784,9 @@ impl Game {
         drop(engine);
         self.state.items.ball_refs.prune();
         self.controls.release_all(&mut self.engine.borrow_mut());
-
-        let engine = self.engine.borrow();
-        let at = self
-            .controls
-            .plunger()
-            .and_then(|i| vpw_table::controls::ball_start_point(&engine, i, self.ball_radius))
-            .unwrap_or_else(|| Vec3::new(0.0, 0.0, self.ball_radius));
-        drop(engine);
         self.engine
             .borrow_mut()
-            .add_ball(Ball::new(at, self.ball_radius));
+            .add_ball(Ball::new(start, self.ball_radius));
     }
 
     /// Fills `out` with interleaved stereo at [`AUDIO_RATE`].

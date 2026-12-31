@@ -35,6 +35,7 @@ const SCORE_INTERVAL_MS: f64 = 100.0;
 const STATS_INTERVAL_MS: f64 = 250.0;
 /// The guide button in the standard gamepad mapping.
 const GUIDE_BUTTON: usize = 16;
+const START_BUTTON: usize = 9;
 const SCORE_SIZE: (u32, u32) = (512, 128);
 
 /// What the interface asks of the window.
@@ -129,6 +130,7 @@ pub struct Player {
     roms: RomFiles,
     game: Option<Game>,
     needs_rom: bool,
+    guide_held: bool,
     audio: Option<AudioOutput>,
     clock: FixedStep,
     governor: QualityGovernor,
@@ -166,6 +168,7 @@ impl Player {
             roms,
             game: None,
             needs_rom: false,
+            guide_held: false,
             audio: AudioOutput::open()
                 .inspect_err(|error| log::warn!("playing without sound: {error}"))
                 .ok(),
@@ -249,10 +252,9 @@ impl Player {
         }
         game.apply_material_changes(&mut scene);
         game.apply_visibility_changes(&mut scene);
-        // A running machine serves its own ball once a game begins.
-        if !game.machine().is_running() {
-            game.new_ball();
-        }
+        game.serve_first_ball(vpw_table::rom::script_serves_balls(
+            &vpx.gamedata.code.string,
+        ));
         self.needs_rom = rom != RomRequirement::NotNeeded;
         if self.needs_rom && !game.machine().is_running() {
             self.explain_missing_rom(&rom);
@@ -450,6 +452,9 @@ impl Player {
     }
 
     pub fn pad_button(&mut self, index: usize, pressed: bool) -> Option<Request> {
+        if quits_with(&mut self.guide_held, index, pressed) {
+            return Some(Request::Quit);
+        }
         if self.is_playing() {
             return match self.settings.control_for_button(index) {
                 Some(control) => {
@@ -839,9 +844,29 @@ fn slider_range(value: Option<&str>) -> Option<(f64, f64)> {
     Some((value.parse().ok()?, max.parse().ok()?))
 }
 
+/// Whether a button completes guide and start, the way out of a game on the
+/// front ends that launch the player.
+fn quits_with(guide_held: &mut bool, index: usize, pressed: bool) -> bool {
+    if index == GUIDE_BUTTON {
+        *guide_held = pressed;
+    }
+    *guide_held && index == START_BUTTON && pressed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_quits_only_while_the_guide_button_is_held() {
+        let mut guide_held = false;
+        assert!(!quits_with(&mut guide_held, START_BUTTON, true));
+        assert!(!quits_with(&mut guide_held, GUIDE_BUTTON, true));
+        assert!(!quits_with(&mut guide_held, START_BUTTON, false));
+        assert!(quits_with(&mut guide_held, START_BUTTON, true));
+        assert!(!quits_with(&mut guide_held, GUIDE_BUTTON, false));
+        assert!(!quits_with(&mut guide_held, START_BUTTON, true));
+    }
 
     #[test]
     fn pace_measures_whole_seconds_and_forgets_pauses() {

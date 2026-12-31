@@ -156,7 +156,7 @@ on an AZERTY keyboard. `Escape` opens the pause menu, `C` changes the view and
 The keyboard and gamepads work at the same time. On a gamepad the shoulder
 buttons are the flippers, the bottom face button the plunger, the directional
 pad nudges, Select inserts a coin, Start starts a game and the guide button
-opens the pause menu.
+opens the pause menu; holding it and pressing Start quits.
 
 ## Several screens
 
@@ -231,7 +231,8 @@ The same in a settings file: `{"camera": "cabinet", "launch": {"rotate": 270}}`.
 ## Not supported
 
 - OpenGL: the graphics driver has to provide Vulkan.
-- The animations and score reels of `.directb2s` files, and the lamps only a
+- The animations and score reels of `.directb2s` files, beyond the lamps an
+  opening animation leaves lit, and the lamps only a
   table script switches.
 - PuP videos that follow events of the game, their sound, and the screens of a
   PuP pack other than the backglass. FlexDMD.

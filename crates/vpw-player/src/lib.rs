@@ -2043,11 +2043,7 @@ pub fn load_table(
         // on, the cabinet walls it turns off. See
         // `vpw_game::Game::apply_visibility_changes`.
         table.apply_visibility_changes(&mut scene);
-        // A scripted trough owns the serve just like a ROM. Injecting a ball
-        // here would also erase the captive balls created during Init.
-        if !table.machine().is_running() && !scripted_trough && table.engine.borrow().balls.is_empty() {
-            table.new_ball();
-        }
+        table.serve_first_ball(scripted_trough);
 
         let t_script = clock_ms();
         trace_load_memory("script");

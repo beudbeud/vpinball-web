@@ -754,9 +754,50 @@ fn a_table_without_a_script_nudge_still_gets_the_cabinet_default() {
 }
 
 #[test]
-fn a_trough_can_hold_the_next_ball_before_the_previous_unhit() {
-    use vpin::vpx::gameitem::{GameItemEnum, kicker::Kicker};
+fn a_table_without_a_plunger_keeps_its_balls_when_asked_for_a_new_one() {
+    let mut game = game("");
+    game.serve_first_ball(false);
+    assert!(game.engine.borrow().balls.is_empty());
+
+    let at = vpw_math::Vec3::new(300.0, 400.0, 25.0);
+    let ball = vpw_physics::ball::Ball::new(at, 25.0);
+    game.engine.borrow_mut().add_ball(ball);
+    game.request_new_ball();
+    let engine = game.engine.borrow();
+    assert_eq!(engine.balls.len(), 1);
+    assert_eq!(engine.balls[0].pos, at);
+}
+
+#[test]
+fn the_first_ball_is_only_served_when_nothing_else_serves_it() {
+    use vpin::vpx::gameitem::{GameItemEnum, plunger::Plunger};
     let mut table = vpin::vpx::VPX::default();
+    table
+        .gameitems
+        .push(GameItemEnum::Plunger(Plunger::default()));
+    let mut scene = vpw_table::geometry::extract(&table);
+    let mut game = Game::load(&table, &mut scene, Resources::new(Rc::new(NoLibraries))).unwrap();
+    let balls = |game: &Game| -> Vec<u32> {
+        let engine = game.engine.borrow();
+        engine.balls.iter().map(|ball| ball.id).collect()
+    };
+    game.serve_first_ball(true);
+    assert!(balls(&game).is_empty());
+    game.serve_first_ball(false);
+    let served = balls(&game);
+    assert_eq!(served.len(), 1);
+    game.serve_first_ball(false);
+    assert_eq!(balls(&game), served);
+}
+
+#[test]
+fn a_trough_can_hold_the_next_ball_before_the_previous_unhit() {
+    use vpin::vpx::gameitem::{GameItemEnum, kicker::Kicker, plunger::Plunger};
+    let mut table = vpin::vpx::VPX::default();
+    // A new ball is only served in front of a plunger.
+    table
+        .gameitems
+        .push(GameItemEnum::Plunger(Plunger::default()));
     table.gameitems.push(GameItemEnum::Kicker(Kicker {
         name: "Cup".into(),
         ..Default::default()

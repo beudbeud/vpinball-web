@@ -2,14 +2,18 @@
 
 use image::RgbaImage;
 
-/// How far a texel may be from the window's own colour, per channel.
+/// How far a texel may be from the ones it is compared with, per channel.
 const TOLERANCE: u8 = 14;
+/// How far apart along a row texels are compared, as a share of its width.
+/// Reflections painted on the window change slower than this, frames faster.
+const REFLECTION_STEP: u32 = 128;
 /// Nothing brighter than this is an unlit display.
 const DARKEST_FRAME: u8 = 60;
 
 /// Where the display goes, as `[left, top, width, height]` fractions of the
 /// picture. It is looked for in the speaker panel, the strip at the bottom
-/// that starts at `panel_top`: a wide, evenly dark box on the centre line.
+/// that starts at `panel_top`: a wide dark box on the centre line, without a
+/// sudden change in it.
 pub fn find(picture: &RgbaImage, panel_top: f32) -> Option<[f32; 4]> {
     let (width, height) = picture.dimensions();
     let first_row = (panel_top.clamp(0.0, 1.0) * height as f32) as u32;
@@ -40,26 +44,37 @@ pub fn find(picture: &RgbaImage, panel_top: f32) -> Option<[f32; 4]> {
     ])
 }
 
-/// The evenly dark box around a texel: across its row, then up and down for as
-/// long as the row stays dark. Ends are exclusive.
+/// The dark box around a texel: across its row for as long as nothing changes
+/// suddenly, then up and down while the rows look like that one. Ends are
+/// exclusive.
 fn dark_box(picture: &RgbaImage, x: u32, y: u32, first_row: u32) -> Option<[u32; 4]> {
-    let seed = picture.get_pixel(x, y).0;
-    if seed[..3].iter().any(|channel| *channel > DARKEST_FRAME) {
+    let dark = |x: u32| {
+        let texel = picture.get_pixel(x, y).0;
+        texel[..3].iter().all(|channel| *channel <= DARKEST_FRAME)
+    };
+    if !dark(x) {
         return None;
     }
-    let alike = |x: u32, y: u32| {
-        let texel = picture.get_pixel(x, y).0;
-        (0..3).all(|i| texel[i].abs_diff(seed[i]) <= TOLERANCE)
+    let alike = |a: (u32, u32), b: (u32, u32)| {
+        let (a, b) = (picture.get_pixel(a.0, a.1).0, picture.get_pixel(b.0, b.1).0);
+        (0..3).all(|i| a[i].abs_diff(b[i]) <= TOLERANCE)
     };
+    let step = (picture.width() / REFLECTION_STEP).max(1);
     let left = (0..x)
         .rev()
-        .take_while(|x| alike(*x, y))
+        .take_while(|&at| dark(at) && alike((at, y), ((at + step).min(x), y)))
         .last()
         .unwrap_or(x);
-    let right = (x..picture.width()).take_while(|x| alike(*x, y)).last()? + 1;
+    let right = (x..picture.width())
+        .take_while(|&at| dark(at) && alike((at, y), (at.saturating_sub(step).max(x), y)))
+        .last()?
+        + 1;
     // A few specks are allowed for: artwork is often stored as JPEG.
+    let seed_row = y;
     let row_alike = |y: &u32| {
-        let same = (left..right).filter(|x| alike(*x, *y)).count() as u32;
+        let same = (left..right)
+            .filter(|x| alike((*x, *y), (*x, seed_row)))
+            .count() as u32;
         same * 100 >= (right - left) * 97
     };
     let top = (first_row..y)
@@ -104,6 +119,21 @@ mod tests {
         let mut picture = glass(Rgba([5, 8, 6, 255]));
         for x in [90, 110] {
             picture.put_pixel(x, 136, Rgba([90, 90, 95, 255]));
+        }
+        let [left, _, width, _] = find(&picture, 0.8).expect("a window");
+        assert!((left - 57.0 / 200.0).abs() < 1e-5);
+        assert!((width - 86.0 / 200.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_reflection_painted_across_the_window_is_part_of_it() {
+        let mut picture = glass(Rgba([5, 8, 6, 255]));
+        for (x, _, texel) in picture
+            .enumerate_pixels_mut()
+            .filter(|(x, y, _)| (57..143).contains(x) && (136..152).contains(y))
+        {
+            let shine = 45 - x.abs_diff(100) as u8;
+            *texel = Rgba([shine, shine, shine, 255]);
         }
         let [left, _, width, _] = find(&picture, 0.8).expect("a window");
         assert!((left - 57.0 / 200.0).abs() < 1e-5);

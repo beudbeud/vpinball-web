@@ -56,7 +56,12 @@ pub fn beside_table(table: &Path, with_window: bool) -> Option<Backglass> {
         }
     }
     Some(Backglass {
-        supplied: SuppliedBackglass { picture, display },
+        // With the lamps that are lit from the start: the head is only redrawn
+        // where a lamp changes, and those may never do.
+        supplied: SuppliedBackglass {
+            picture: on_head.picture().clone(),
+            display,
+        },
         on_head,
         in_window,
     })
@@ -65,16 +70,21 @@ pub fn beside_table(table: &Path, with_window: bool) -> Option<Backglass> {
 /// A backglass that is a video, as it looks before the video plays.
 /// Every frame is uploaded at the head's size, so a slow memory wants it small.
 pub fn from_video(video: &Path, with_window: bool, head_width: u32) -> Option<Backglass> {
-    let picture = fitted(crate::video::still(video)?);
-    let on_head = LitBackglass::new(for_head(&picture, head_width)?);
-    let in_window = with_window.then(|| LitBackglass::new(picture.clone()));
+    from_first_frame(crate::video::still(video)?, with_window, head_width)
+}
+
+fn from_first_frame(frame: RgbaImage, with_window: bool, head_width: u32) -> Option<Backglass> {
+    let picture = fitted(frame);
+    let head_picture = for_head(&picture, head_width)?;
     Some(Backglass {
+        // The head's texture takes its size from this picture, and refuses
+        // frames of any other size.
         supplied: SuppliedBackglass {
-            picture,
+            picture: head_picture.clone(),
             display: None,
         },
-        on_head,
-        in_window,
+        on_head: LitBackglass::new(head_picture),
+        in_window: with_window.then(|| LitBackglass::new(picture)),
     })
 }
 
@@ -109,4 +119,45 @@ fn fitted(picture: RgbaImage) -> RgbaImage {
         side.max(1) as u32
     };
     imageops::thumbnail(&picture, scaled(width), scaled(height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_head_starts_with_the_lamps_that_are_always_lit() {
+        use base64::Engine;
+        let encoded = |color: [u8; 4]| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            RgbaImage::from_pixel(8, 8, image::Rgba(color))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+        };
+        let table = std::env::temp_dir().join(format!("lit-glass-{}.vpx", std::process::id()));
+        let file = table.with_extension("directb2s");
+        let text = format!(
+            r#"<Bulb Parent="Backglass" InitialState="1" LocX="0" LocY="0" Width="8" Height="8" Image="{}" />
+            <BackglassImage Value="{}" />"#,
+            encoded([250, 240, 230, 255]),
+            encoded([20, 20, 20, 255]),
+        );
+        std::fs::write(&file, text).unwrap();
+        let glass = beside_table(&table, false);
+        std::fs::remove_file(&file).unwrap();
+        let picture = glass.unwrap().supplied.picture;
+        assert_eq!(picture.get_pixel(4, 4).0, [250, 240, 230, 255]);
+    }
+
+    #[test]
+    fn the_head_has_the_size_of_the_video_frames_it_receives() {
+        for head_width in [528, ART_WIDTH] {
+            let glass = from_first_frame(RgbaImage::new(1440, 1080), true, head_width).unwrap();
+            let frames = glass.on_head.picture().dimensions();
+            assert_eq!(glass.supplied.picture.dimensions(), frames);
+            assert!(frames.0 <= head_width);
+            assert!(glass.in_window.unwrap().picture().width() > frames.0);
+        }
+    }
 }

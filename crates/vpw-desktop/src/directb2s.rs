@@ -39,6 +39,10 @@ impl Bulb<'_> {
     }
 }
 
+/// The `DualMode` of what belongs to the "fantasy" variant of a glass, which
+/// replaces the authentic one.
+const FANTASY_ONLY: u32 = 2;
+
 /// The main picture, at its original size.
 pub fn artwork(file: &[u8]) -> Option<RgbaImage> {
     let element = elements(file, b"<BackglassImage ").next()?;
@@ -53,14 +57,52 @@ pub fn speaker_panel_height(file: &[u8]) -> Option<u32> {
 /// The lamps that can ever light, in the order they are drawn.
 ///
 /// Those left out are off until a script or an animation asks for them, which
-/// this player does not do.
+/// this player does not do. Only what an opening animation leaves lit is lit,
+/// from the start.
 pub fn bulbs(file: &[u8]) -> impl Iterator<Item = Bulb<'_>> {
-    elements(file, b"<Bulb ").filter_map(|element| bulb(&element))
+    let left_lit = left_lit_by_opening_animations(file);
+    elements(file, b"<Bulb ").filter_map(move |element| bulb(&element, &left_lit))
 }
 
-fn bulb<'a>(element: &Element<'a>) -> Option<Bulb<'a>> {
-    /// Lamps of the "fantasy" variant, which replaces the authentic one.
-    const FANTASY_ONLY: u32 = 2;
+/// Many a glass flickers when it is switched on and then stays lit, and has no
+/// other light. These are the names of the bulbs that do.
+fn left_lit_by_opening_animations(file: &[u8]) -> Vec<&[u8]> {
+    /// The value of `LightsStateAtAnimationEnd` that leaves its bulbs on.
+    const INVOLVED_LIGHTS_ON: u32 = 2;
+    let mut names = Vec::new();
+    for (animation, steps) in animations(file) {
+        let is = |name, value| animation.number(name) == Some(value);
+        let ends = animation.number("Loops").is_some_and(|loops| loops > 0);
+        if ends
+            && is("StartAnimationAtBackglassStartup", 1)
+            && is("LightsStateAtAnimationEnd", INVOLVED_LIGHTS_ON)
+            && !is("ResetLightsAtAnimationEnd", 1)
+            && !is("DualMode", FANTASY_ONLY)
+        {
+            let lists = elements(steps, b"<AnimationStep ")
+                .flat_map(|step| [step.value("On"), step.value("Off")])
+                .flatten();
+            names.extend(lists.flat_map(|list| list.split(|byte| *byte == b',')));
+        }
+    }
+    names.retain(|name| !name.is_empty());
+    names
+}
+
+/// Each animation with the text its steps are in.
+fn animations(file: &[u8]) -> impl Iterator<Item = (Element<'_>, &[u8])> {
+    const TAG: &[u8] = b"<Animation ";
+    const END: &[u8] = b"</Animation>";
+    let find = |text: &[u8], tag: &[u8]| text.windows(tag.len()).position(|w| w == tag);
+    let mut rest = file;
+    std::iter::from_fn(move || {
+        rest = &rest[find(rest, TAG)? + TAG.len()..];
+        let steps = &rest[..find(rest, END).unwrap_or(rest.len())];
+        Some((Element::read(rest), steps))
+    })
+}
+
+fn bulb<'a>(element: &Element<'a>, left_lit: &[&[u8]]) -> Option<Bulb<'a>> {
     let on_glass = element.value("Parent") == Some(b"Backglass");
     if !on_glass
         || element.number("Visible") == Some(0)
@@ -68,6 +110,10 @@ fn bulb<'a>(element: &Element<'a>) -> Option<Bulb<'a>> {
     {
         return None;
     }
+    let initially_lit = element.number("InitialState") == Some(1)
+        || element
+            .value("Name")
+            .is_some_and(|name| left_lit.contains(&name));
     let number = element
         .number("RomID")
         .and_then(|id| u8::try_from(id).ok())
@@ -76,10 +122,9 @@ fn bulb<'a>(element: &Element<'a>) -> Option<Bulb<'a>> {
         (1, Some(number)) => LampDriver::Lamp(number),
         (2, Some(number)) => LampDriver::Solenoid(number),
         (3, Some(number)) => LampDriver::IlluminationString(number),
-        (0, _) | (_, None) if element.number("InitialState") == Some(1) => LampDriver::Always,
+        (0, _) | (_, None) if initially_lit => LampDriver::Always,
         _ => return None,
     };
-    let initially_lit = element.number("InitialState") == Some(1);
     let span = |start: u32, length: u32| Some(start..start.checked_add(length)?);
     Some(Bulb {
         driver,
@@ -218,5 +263,33 @@ mod tests {
         assert_eq!(bulb(r#"RomID="0" RomIDType="0" InitialState="0""#), None);
         assert_eq!(bulb(r#"RomID="1" RomIDType="1" Visible="0""#), None);
         assert_eq!(bulb(r#"RomID="1" RomIDType="1" DualMode="2""#), None);
+    }
+
+    #[test]
+    fn an_opening_animation_leaves_its_bulbs_lit() {
+        let lit = |animation: &str| {
+            let file = format!(
+                r#"<Animations><Animation {animation}>
+                <AnimationStep Step="1" On="" Off="flash,glass" />
+                <AnimationStep Step="2" On="glass" Off="glass" />
+                </Animation></Animations>
+                <Bulb Parent="Backglass" Name="glass" RomID="0" InitialState="0" LocX="5" LocY="6" Width="7" Height="8" Image="AAAA" />
+                <Bulb Parent="Backglass" Name="other" RomID="0" InitialState="0" LocX="5" LocY="6" Width="7" Height="8" Image="AAAA" />"#
+            );
+            bulbs(file.as_bytes())
+                .map(|bulb| (bulb.driver, bulb.initially_lit))
+                .collect::<Vec<_>>()
+        };
+        let opening = r#"StartAnimationAtBackglassStartup="1""#;
+        let stays_lit = r#"LightsStateAtAnimationEnd="2""#;
+        assert_eq!(
+            lit(&format!(r#"Loops="3" {opening} {stays_lit}"#)),
+            [(LampDriver::Always, true)]
+        );
+        // One that never ends, one that ends dark and one nothing starts.
+        assert_eq!(lit(&format!(r#"Loops="0" {opening} {stays_lit}"#)), []);
+        let ends_dark = r#"LightsStateAtAnimationEnd="1""#;
+        assert_eq!(lit(&format!(r#"Loops="3" {opening} {ends_dark}"#)), []);
+        assert_eq!(lit(&format!(r#"Loops="3" {stays_lit}"#)), []);
     }
 }

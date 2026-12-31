@@ -96,6 +96,10 @@ fn overlay_hdr(base : vec4<f32>, blend : vec4<f32>) -> vec4<f32> {
 // reads need implicit derivatives across the entire fragment quad.
 @fragment
 fn fs_flasher(in : VsOut) -> @location(0) vec4<f32> {
+    return flasher_color(in);
+}
+
+fn flasher_color(in : VsOut) -> vec4<f32> {
     let mode = f.blend.z;
     var p1 = vec4<f32>(1.0);
     var p2 = vec4<f32>(1.0);
@@ -150,11 +154,36 @@ fn fs_flasher(in : VsOut) -> @location(0) vec4<f32> {
 // the stage above whether a flasher has them or not.
 @fragment
 fn fs_picture(in : VsOut) -> @location(0) vec4<f32> {
+    return picture_color(in);
+}
+
+fn picture_color(in : VsOut) -> vec4<f32> {
     let picture = textureSample(tex_a, samp, in.uv);
     if (picture.a <= f.tests.x) {
         return vec4<f32>(0.0);
     }
     return blended(f.color * picture);
+}
+
+// Both again into the sum of the still layers: what it adds, the light it lets
+// through and what it keeps are all blended with the same color. See
+// `flat/still_layers.rs`.
+struct Merged {
+    @location(0) color   : vec4<f32>,
+    @location(1) through : vec4<f32>,
+    @location(2) kept    : vec4<f32>,
+};
+
+@fragment
+fn fs_flasher_merge(in : VsOut) -> Merged {
+    let color = flasher_color(in);
+    return Merged(color, color, color);
+}
+
+@fragment
+fn fs_picture_merge(in : VsOut) -> Merged {
+    let color = picture_color(in);
+    return Merged(color, color, color);
 }
 
 // What the blend state of the flasher expects.

@@ -52,6 +52,28 @@ fn fs_main(in : RestingOut) -> Pixel {
     return out;
 }
 
+struct Merged {
+    @location(0)         color   : vec4<f32>,
+    @location(1)         through : vec4<f32>,
+    @location(2)         kept    : vec4<f32>,
+    @builtin(frag_depth) depth   : f32,
+};
+
+// Into the sum of the still layers. See `still_layers.rs`.
+@fragment
+fn fs_merge(in : RestingOut) -> Merged {
+    let at = vec2<i32>(in.clip.xy) + in.offset;
+    var out : Merged;
+    out.depth = textureLoad(depth, at, 0);
+    if (out.depth >= 1.0) {
+        discard;
+    }
+    out.color = textureLoad(color, at, 0);
+    out.through = vec4<f32>(textureLoad(through, at, 0).rgb, out.color.a);
+    out.kept = vec4<f32>(0.0, 0.0, 0.0, out.color.a);
+    return out;
+}
+
 // The light behind it is the live one.
 @fragment
 fn fs_see_through(in : RestingOut) -> Pixel {

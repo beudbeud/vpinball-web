@@ -527,6 +527,15 @@ impl DynamicParts {
         (glass && drawn).then_some((part.written, part.image_revision))
     }
 
+    /// The same for whatever is drawn among the layers over the table, light and
+    /// all.
+    pub(crate) fn layer_drawn(&self, index: usize) -> Option<crate::flat::Looks> {
+        let part = &self.parts[index];
+        let shows = part.layer.as_ref().is_none_or(LightLayer::contributes);
+        (part.visible && part.index_count != 0 && shows)
+            .then_some((part.written, part.image_revision))
+    }
+
     /// Whether a ball between this piece and its lamp shows on it.
     pub(crate) fn takes_ball_shadows(&self, index: usize) -> bool {
         self.parts[index].takes_ball_shadows

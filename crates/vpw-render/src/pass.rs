@@ -11,7 +11,7 @@ use crate::lights::Lights;
 use crate::pipeline::TablePipeline;
 use crate::scene::GpuScene;
 mod transparency;
-pub(crate) use transparency::{contiguous_draws, draw_layers};
+pub(crate) use transparency::{contiguous_draws, draw_layers, merge_layers};
 
 /// Only the ambient occlusion path needs depth after the scene pass.
 pub(crate) fn depth_store(depth: &wgpu::TextureView) -> wgpu::StoreOp {
@@ -360,6 +360,7 @@ pub fn draw_full(
         lights,
         flashers,
         filter,
+        |_| true,
         |_| true,
         None,
     );

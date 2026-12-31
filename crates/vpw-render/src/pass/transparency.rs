@@ -49,6 +49,7 @@ pub(crate) fn draw_layers(
     flashers: Option<&Flashers>,
     filter: impl Fn(&Batch) -> bool,
     part_visible: impl Fn(usize) -> bool,
+    flasher_visible: impl Fn(usize) -> bool,
     pictures: Option<&crate::flat::Resting>,
 ) {
     let mut layers = Vec::new();
@@ -90,15 +91,9 @@ pub(crate) fn draw_layers(
         }));
     }
     if let Some(flashers) = flashers {
-        layers.extend(flashers.layer_depths().map(|(index, depth)| Layer {
-            source: Source::Flasher,
-            index,
-            depth,
-        }));
+        layers.extend(flasher_layers(flashers, flasher_visible));
     }
-    // RenderDevice::DrawMesh uses depth bias minus world Z. Equal depths
-    // preserve submission order, even when the material bindings differ.
-    layers.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    sort(&mut layers);
     for run in layers.chunk_by(|a, b| a.source == b.source) {
         let indices = run.iter().map(|layer| layer.index);
         match run[0].source {
@@ -155,6 +150,66 @@ pub(crate) fn draw_layers(
                 indices,
                 pipeline.ball_shadows,
             ),
+        }
+    }
+}
+
+fn flasher_layers(
+    flashers: &Flashers,
+    visible: impl Fn(usize) -> bool,
+) -> impl Iterator<Item = Layer> {
+    let layers = flashers.layer_depths();
+    layers
+        .filter(move |&(index, _)| visible(index))
+        .map(|(index, depth)| Layer {
+            source: Source::Flasher,
+            index,
+            depth,
+        })
+}
+
+/// RenderDevice::DrawMesh uses depth bias minus world Z. Equal depths
+/// preserve submission order, even when the material bindings differ.
+fn sort(layers: &mut [Layer]) {
+    layers.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+}
+
+/// Draws the pictures of pieces and the flashers into the sum of the still
+/// layers, in the order [`draw_layers`] has them in.
+pub(crate) fn merge_layers(
+    pass: &mut wgpu::RenderPass<'_>,
+    pipeline: &TablePipeline,
+    parts: &DynamicParts,
+    flashers: Option<&Flashers>,
+    pictures: &crate::flat::Resting,
+    part_visible: impl Fn(usize) -> bool,
+    flasher_visible: impl Fn(usize) -> bool,
+) {
+    let pieces = parts.layer_depths();
+    let mut layers: Vec<Layer> = pieces
+        .filter(|&(index, ..)| part_visible(index))
+        .map(|(index, depth, ..)| Layer {
+            source: Source::Pictured,
+            index,
+            depth,
+        })
+        .collect();
+    if let Some(flashers) = flashers {
+        layers.extend(flasher_layers(flashers, flasher_visible));
+    }
+    sort(&mut layers);
+    for run in layers.chunk_by(|a, b| a.source == b.source) {
+        let indices = run.iter().map(|layer| layer.index);
+        if run[0].source == Source::Pictured {
+            pictures.merge_pieces(pass, indices);
+            continue;
+        }
+        for index in indices {
+            flashers.expect("queued flashers").merge_layer(
+                pass,
+                &pipeline.light_frame_bind_group,
+                index,
+            );
         }
     }
 }

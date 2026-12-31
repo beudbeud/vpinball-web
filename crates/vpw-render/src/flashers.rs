@@ -104,6 +104,8 @@ struct Entry {
     /// swaps `ImageA` gets a new bind group and one that rewrites the same
     /// name does not.
     bound: (String, String),
+    /// Counts how often it was given another look.
+    revision: u32,
 }
 
 /// The machine's dot matrix as a texture, one texel per dot.
@@ -123,6 +125,9 @@ pub struct Flashers {
     absorb: wgpu::RenderPipeline,
     /// The same three for a flasher with one picture and no shadows on it.
     pictures_only: [wgpu::RenderPipeline; 3],
+    /// Into the sum of the still layers, by the blend, each with the one for a
+    /// single picture first. See `flat/still_layers.rs`.
+    merging: Option<[[wgpu::RenderPipeline; 2]; 3]>,
     /// The display, painted and additive (`EnableAlphaBlend`,
     /// `RenderDevice.cpp:2497-2505`, as `flasher.cpp:1332` calls it).
     dmd_alpha: wgpu::RenderPipeline,
@@ -248,7 +253,7 @@ impl Flashers {
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
         })];
 
-        let make = |name: &str, entry: &str, blend: wgpu::BlendComponent| {
+        let make_into = |name: &str, entry: &str, targets: &[_], samples: u32| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
@@ -261,14 +266,7 @@ impl Flashers {
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some(entry),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend: Some(wgpu::BlendState {
-                            color: blend,
-                            alpha: wgpu::BlendComponent::REPLACE,
-                        }),
-                        write_mask: wgpu::ColorWrites::COLOR,
-                    })],
+                    targets,
                     compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
@@ -294,6 +292,36 @@ impl Flashers {
                 multiview_mask: None,
                 cache: None,
             })
+        };
+
+        let target = |format, blend| {
+            Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState {
+                    color: blend,
+                    alpha: wgpu::BlendComponent::REPLACE,
+                }),
+                write_mask: wgpu::ColorWrites::COLOR,
+            })
+        };
+        let make = |name: &str, entry: &str, blend: wgpu::BlendComponent| {
+            make_into(name, entry, &[target(color_format, blend)], samples)
+        };
+        // The sum takes what a flasher adds, and its other two parts only what
+        // the flasher does to whatever is under it.
+        let make_merging = |blend: wgpu::BlendComponent| {
+            let under = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                ..blend
+            };
+            let [color, through, kept] = crate::flat::SUM_FORMATS;
+            let targets = [
+                target(color, blend),
+                target(through, under),
+                target(kept, under),
+            ];
+            ["fs_picture_merge", "fs_flasher_merge"]
+                .map(|entry| make_into("vpw-flasher-merge", entry, &targets, 1))
         };
 
         // `SRC_ALPHA`, `INVSRC_ALPHA`, `ADD` (`flasher.cpp:1302-1304`, the
@@ -327,7 +355,12 @@ impl Flashers {
             "fs_flasher"
         };
 
+        let mergeable =
+            source.contains("fn fs_picture_merge(") && crate::flat::keeps_pictures(device, samples);
+
         Self {
+            merging: mergeable
+                .then(|| [painted, additive, wgpu::BlendComponent::OVER].map(make_merging)),
             pictures_only: [painted, additive, wgpu::BlendComponent::OVER]
                 .map(|blend| make("vpw-flasher-picture", picture, blend)),
             alpha: make("vpw-flasher", "fs_flasher", painted),
@@ -478,6 +511,7 @@ impl Flashers {
                 bind_group,
                 data,
                 bound,
+                revision: 0,
             });
         }
 
@@ -692,8 +726,10 @@ impl Flashers {
         if let Some(bg) = bind_group {
             entry.bind_group = bg;
             entry.bound = bound;
+            entry.revision = entry.revision.wrapping_add(1);
         }
         if data != entry.data {
+            entry.revision = entry.revision.wrapping_add(1);
             entry.data = data;
             queue.write_buffer(&entry.uniform, 0, bytemuck::bytes_of(&data));
         }
@@ -818,32 +854,78 @@ impl Flashers {
     }
 
     fn visible_layers(&self) -> impl Iterator<Item = (usize, &Entry)> {
-        self.entries.iter().enumerate().filter(|(_, e)| {
-            matches!(e.shape.mode, RenderMode::Flasher | RenderMode::Dmd)
-                && e.state.is_drawn()
-                && e.data.color[3] > 0.0
-        })
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| is_visible(e))
+    }
+
+    /// The box in the world around one flasher.
+    pub(crate) fn drawn_box(&self, index: usize) -> (Vec3, Vec3) {
+        let entry = &self.entries[index];
+        let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let outline = entry.shape.vertices.iter().fold(start, |(low, high), v| {
+            let at = Vec3::new(v.pos[0], v.pos[1], 0.0);
+            (low.min(at), high.max(at))
+        });
+        crate::flat::moved_box(outline, entry.shape.transform(&entry.state))
     }
 
     /// Boxes in the world around the flashers that are lit.
     pub(crate) fn drawn_boxes(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
-        self.visible_layers().map(|(_, entry)| {
-            let start = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-            let outline = entry.shape.vertices.iter().fold(start, |(low, high), v| {
-                let at = Vec3::new(v.pos[0], v.pos[1], 0.0);
-                (low.min(at), high.max(at))
-            });
-            crate::flat::moved_box(outline, entry.shape.transform(&entry.state))
-        })
+        self.visible_layers()
+            .map(|(index, _)| self.drawn_box(index))
     }
 
     pub(crate) fn layer_depths(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
-        self.visible_layers()
-            // Both display blends are neutral at zero opacity. Skip the
-            // thirteen taps without changing which display owns the HUD.
-            .filter(|(_, e)| e.shape.mode != RenderMode::Dmd || e.data.res[2] != 0.0)
-            .filter(|(_, e)| e.shape.mode == RenderMode::Dmd || !e.data.is_imperceptible())
+        let entries = self.entries.iter().enumerate();
+        entries
+            .filter(|(_, e)| is_layer(e))
             .map(|(i, e)| (i, e.shape.sort_depth(&e.state)))
+    }
+
+    /// What flasher `index` looks like among the layers, as a number that
+    /// changes with it, and whether it tints what is under it. `None` while it
+    /// is not drawn.
+    pub(crate) fn layer_looks(&self, index: usize) -> Option<(u32, bool)> {
+        let entry = &self.entries[index];
+        let tints = entry.state.blend_mode == BlendMode::Add;
+        is_layer(entry).then_some((entry.revision, tints))
+    }
+
+    /// Whether it can go in the sum of the still layers.
+    pub(crate) fn can_merge(&self, index: usize, ball_shadows: bool) -> bool {
+        let entry = &self.entries[index];
+        let shadowed = ball_shadows && entry.data.shadow_light[3] > 0.0;
+        self.merging.is_some() && entry.shape.mode == RenderMode::Flasher && !shadowed
+    }
+
+    /// Draws one that can into the sum of the still layers.
+    pub(crate) fn merge_layer(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: &wgpu::BindGroup,
+        index: usize,
+    ) {
+        let (Some(vertices), Some(indices), Some(pipelines)) =
+            (&self.vertices, &self.indices, &self.merging)
+        else {
+            return;
+        };
+        let entry = &self.entries[index];
+        let blend = match entry.state.blend_mode {
+            BlendMode::Painted => 0,
+            BlendMode::Add => 1,
+            BlendMode::Absorb => 2,
+        };
+        let several_pictures = entry.data.blend[2] != 0.0;
+        pass.set_pipeline(&pipelines[blend][usize::from(several_pictures)]);
+        pass.set_bind_group(0, frame, &[]);
+        pass.set_bind_group(1, &entry.bind_group, &[]);
+        pass.set_vertex_buffer(0, vertices.slice(..));
+        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+        let end = entry.first_index + entry.index_count;
+        pass.draw_indexed(entry.first_index..end, 0, 0..1);
     }
 
     pub(crate) fn draw_layers(
@@ -885,6 +967,23 @@ impl Flashers {
             pass.draw_indexed(e.first_index..e.first_index + e.index_count, 0, 0..1);
         }
     }
+}
+
+fn is_visible(e: &Entry) -> bool {
+    matches!(e.shape.mode, RenderMode::Flasher | RenderMode::Dmd)
+        && e.state.is_drawn()
+        && e.data.color[3] > 0.0
+}
+
+/// Whether it is drawn: visible, and with something to see.
+fn is_layer(e: &Entry) -> bool {
+    is_visible(e)
+        && match e.shape.mode {
+            // Both display blends are neutral at zero opacity. Skip the
+            // thirteen taps without changing which display owns the HUD.
+            RenderMode::Dmd => e.data.res[2] != 0.0,
+            _ => !e.data.is_imperceptible(),
+        }
 }
 
 #[cfg(test)]

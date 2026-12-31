@@ -27,6 +27,7 @@
 mod baked_light;
 mod resting;
 mod steady_light;
+mod still_layers;
 mod studio;
 
 use crate::dynamic::DynamicParts;
@@ -40,7 +41,9 @@ use vpw_math::{Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use resting::Kind;
+pub(crate) use resting::supported as keeps_pictures;
 pub(crate) use resting::{Looks, PICTURE_FORMATS, Resting};
+pub(crate) use still_layers::SUM_FORMATS;
 
 /// Where a layer's light comes from.
 #[derive(Clone, Copy)]
@@ -148,6 +151,7 @@ pub struct Flat {
     sum_pipeline: wgpu::RenderPipeline,
     resting: Resting,
     resting_glass: Resting,
+    still_layers: still_layers::StillLayers,
     blit_pipeline: wgpu::RenderPipeline,
     diff_pipeline: wgpu::RenderPipeline,
     light_pipeline: wgpu::RenderPipeline,
@@ -476,6 +480,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             ..Default::default()
         });
         Self {
+            still_layers: still_layers::StillLayers::new(device, format, samples, &live_layout),
             live_layout,
             bake_layout,
             base_pipeline,
@@ -505,6 +510,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         self.studio = None;
         self.resting.forget();
         self.resting_glass.forget();
+        self.still_layers.forget();
     }
 
     /// How many layers of baked light the last frame showed from pictures.
@@ -520,6 +526,11 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             self.resting.pictured() + self.resting_glass.pictured(),
             summed,
         )
+    }
+
+    /// Whether the last frame showed the still layers merged into one.
+    pub(crate) fn merges_layers(&self) -> bool {
+        self.still_layers.is_shown()
     }
 
     pub(crate) fn baking(&self) -> bool {
@@ -1474,6 +1485,26 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
                     post.transmission_view(),
                 );
             }
+            let live = scene.batches.iter().filter(|b| head && is_live(b));
+            let live: Vec<[u32; 4]> = live
+                .map(|batch| {
+                    Self::occupied_pixels(camera_vp, std::iter::once(batch.bounds), baked.size)
+                })
+                .collect();
+            let table = still_layers::Table {
+                pipeline,
+                dynamic,
+                flashers,
+                solid: &self.resting,
+                glass: &self.resting_glass,
+                photograph: &baked.live_bind,
+                transmission: post.transmission_view(),
+                camera: camera_vp,
+                size: baked.size,
+            };
+            let pictured_light = &baked.pictured_light;
+            self.still_layers
+                .update(device, queue, encoder, &table, pictured_light, &live);
         }
         if !instances.is_empty() {
             queue.write_buffer(&baked.instances, 0, bytemuck::cast_slice(&instances));
@@ -1547,17 +1578,32 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             pass.set_pipeline(&pipeline.opaque);
             scene.draw_filtered(&mut pass, |b| is_live(b) && !b.transparent);
         }
-        crate::pass::draw_layers(
-            &mut pass,
-            pipeline,
-            scene,
-            dynamic,
-            None,
-            flashers,
-            |batch| head && is_live(batch),
-            |piece| !baked.pictured_light[piece],
-            Some(&self.resting_glass),
-        );
+        // The still layers in one go, and one by one around what moves.
+        let still = Some(&self.still_layers).filter(|still| still.is_shown());
+        let whole = [[0, 0, baked.size.0, baked.size.1]];
+        for &area in still.map_or(&whole[..], |still| still.apart()) {
+            let [left, top, width, height] = area;
+            pass.set_scissor_rect(left, top, width, height);
+            crate::pass::draw_layers(
+                &mut pass,
+                pipeline,
+                scene,
+                dynamic,
+                None,
+                flashers,
+                |batch| head && is_live(batch),
+                |piece| {
+                    let near = still.is_none_or(|still| still.piece_reaches(piece, area));
+                    near && !baked.pictured_light[piece]
+                },
+                |flasher| still.is_none_or(|still| still.flasher_reaches(flasher, area)),
+                Some(&self.resting_glass),
+            );
+        }
+        pass.set_scissor_rect(0, 0, baked.size.0, baked.size.1);
+        if let Some(still) = still {
+            still.draw(&mut pass);
+        }
         // The score on the backdrop. Over the photograph whichever kind of
         // window it is: the photograph already has the table in it, and a
         // painted window the table stands on cannot go under it here. The

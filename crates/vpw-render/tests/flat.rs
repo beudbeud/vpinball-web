@@ -187,6 +187,11 @@ fn mean_diff(a: &[u8], b: &[u8]) -> f64 {
     sum as f64 / a.len() as f64
 }
 
+fn worst_diff(a: &[u8], b: &[u8]) -> u8 {
+    let channels = a.iter().zip(b);
+    channels.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+}
+
 fn mean(img: &[u8]) -> f64 {
     img.iter().map(|&v| u64::from(v)).sum::<u64>() as f64 / img.len() as f64
 }
@@ -544,6 +549,186 @@ fn glass_looks_the_same_from_a_picture() {
         let diff = mean_diff(live, settled);
         println!("moment {moment}: {diff:.3}, lamp {shows:.3}");
         assert!(diff < 0.1, "moment {moment}: mean difference {diff:.3}");
+    }
+}
+
+/// A square with nothing but a color, standing over the floor.
+fn flasher(
+    [left, top, right, bottom]: [f32; 4],
+    height: f32,
+    blend_mode: vpw_table::flasher::BlendMode,
+    (color, alpha): ([f32; 3], f32),
+) -> vpw_table::flasher::Flasher {
+    use vpin::vpx::gameitem::{dragpoint::DragPoint, flasher::Flasher};
+    let corner = |x: f32, y: f32| DragPoint {
+        x,
+        y,
+        smooth: false,
+        ..Default::default()
+    };
+    let drawn = Flasher {
+        height,
+        is_visible: true,
+        drag_points: vec![
+            corner(left, top),
+            corner(left, bottom),
+            corner(right, bottom),
+            corner(right, top),
+        ],
+        ..Default::default()
+    };
+    let mut flasher = vpw_table::flasher::build(&drawn, floor_with_lamp().playfield)
+        .expect("four corners make a flasher");
+    flasher.state.blend_mode = blend_mode;
+    flasher.state.color = color;
+    flasher.state.alpha = alpha;
+    flasher
+}
+
+/// Layers that keep still are merged into one picture. Whatever happens next to
+/// them, under them or between them, nobody can tell.
+#[test]
+fn still_layers_look_the_same_merged() {
+    use vpw_table::flasher::BlendMode;
+    let _others = gpu();
+    let gpu = pollster::block_on(Offscreen::with_samples(W, H, Some(1)));
+    let Ok(mut gpu) = gpu else { return };
+    let mut scene = floor_with_lamp();
+    scene.lights[0].falloff_radius = 700.0;
+    let mut glass = scene.materials[0].clone();
+    glass.name = "glass".into();
+    glass.base_color = [0.7, 0.3, 0.2];
+    glass.opacity = 0.5;
+    glass.opacity_active = true;
+    scene.materials.push(glass);
+    let half = [-450.0, -450.0, 100.0, 450.0];
+    scene.flashers = vec![
+        flasher(
+            [-450.0, -450.0, 450.0, 450.0],
+            20.0,
+            BlendMode::Painted,
+            ([0.1, 0.3, 0.6], 40.0),
+        ),
+        flasher(
+            [-400.0, -450.0, 450.0, 450.0],
+            210.0,
+            BlendMode::Painted,
+            ([0.5, 0.4, 0.1], 30.0),
+        ),
+        flasher(half, 330.0, BlendMode::Add, ([1.0, 0.3, 0.1], 60.0)),
+        flasher(
+            [-450.0, -450.0, 450.0, 0.0],
+            420.0,
+            BlendMode::Absorb,
+            ([0.1, 0.2, 0.1], 30.0),
+        ),
+    ];
+    let camera = top_down();
+    let uploaded = gpu.upload(&scene);
+    gpu.upload_lights(&scene);
+    gpu.upload_flashers(&scene);
+    // Apart from each other: pictures only have the order of whole pieces.
+    let places = [
+        Vec3::new(-60.0, 0.0, 150.0),
+        Vec3::new(40.0, 30.0, 370.0),
+        Vec3::new(230.0, -190.0, 220.0),
+    ];
+    let mut parts = places.map(toy);
+    for part in &mut parts[..2] {
+        part.mesh.material = "glass".into();
+        part.anim = vpw_table::animation::Animation::Primitive {
+            index: 0,
+            origin_z: 0.0,
+            depth_mask: true,
+            lamp_index: None,
+        };
+    }
+    gpu.upload_dynamic(&scene, &parts);
+    gpu.set_bloom(0.0);
+
+    let ball =
+        Mat4::from_translation(Vec3::new(-60.0, 0.0, 280.0)) * Mat4::from_scale(Vec3::splat(25.0));
+    type Change<'a> = &'a dyn Fn(&mut Offscreen, bool);
+    let flash = |index: usize, alpha: f32| {
+        let state = scene.flashers[index].state.clone();
+        move |gpu: &mut Offscreen, on: bool| {
+            let mut state = state.clone();
+            if on {
+                state.alpha = alpha;
+            }
+            let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
+            gpu.flashers.set_state(&device, &queue, index, &state, 1.0);
+        }
+    };
+    let move_to = |piece: usize, at: Vec3| {
+        move |gpu: &mut Offscreen, on: bool| {
+            let at = if on { at } else { places[piece] };
+            let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+            dynamic.set_part_transform(piece, toy_place(at));
+        }
+    };
+    let changes: [(&str, Change<'_>); 8] = [
+        ("nothing", &|_, _| ()),
+        ("the lamp goes out", &|gpu, on| {
+            gpu.lights.set_state(0, if on { 0.0 } else { 1.0 }, 1.0);
+        }),
+        ("a ball between the layers", &|gpu, on| {
+            let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+            dynamic.set_ball_transform(0, on.then_some(ball));
+        }),
+        ("a glass moves", &move_to(1, Vec3::new(-20.0, 90.0, 370.0))),
+        (
+            "what hides them moves",
+            &move_to(2, Vec3::new(200.0, -150.0, 380.0)),
+        ),
+        ("a glass is hidden", &|gpu, on| {
+            let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+            dynamic.set_part_visible(0, !on);
+        }),
+        ("a flasher is dimmed", &flash(2, 20.0)),
+        ("a flasher goes out", &flash(3, 0.0)),
+    ];
+    let frames = |gpu: &mut Offscreen, count: usize| {
+        for _ in 1..count {
+            gpu.render(&uploaded, &camera);
+        }
+        gpu.render(&uploaded, &camera)
+    };
+    // The light that comes through is refreshed every few frames.
+    const REFRESHED: usize = 8;
+    const SETTLED: usize = 100;
+    let mut seen = Vec::new();
+    for (what, change) in changes {
+        change(&mut gpu, true);
+        gpu.flat_on(&uploaded, &camera);
+        let expected = frames(&mut gpu, REFRESHED);
+        assert!(!gpu.flat_layers_merged(), "{what}: too early");
+
+        change(&mut gpu, false);
+        gpu.flat_on(&uploaded, &camera);
+        frames(&mut gpu, SETTLED);
+        assert!(gpu.flat_layers_merged(), "{what}: not merged");
+        change(&mut gpu, true);
+        let after = frames(&mut gpu, REFRESHED);
+        // Then what changed is merged again in its place.
+        let much_later = frames(&mut gpu, SETTLED);
+        assert!(gpu.flat_layers_merged(), "{what}: not merged again");
+        for (when, picture) in [("after", &after), ("much later", &much_later)] {
+            let (mean, worst) = (
+                mean_diff(&expected, picture),
+                worst_diff(&expected, picture),
+            );
+            println!("{what}, {when}: {mean:.3}, {worst}");
+            assert!(
+                mean < 0.1 && worst <= 2,
+                "{what}, {when}: {mean:.3}, {worst}"
+            );
+        }
+        change(&mut gpu, false);
+        seen.push(expected);
+    }
+    for (picture, (what, _)) in seen[1..].iter().zip(&changes[1..]) {
+        assert!(worst_diff(&seen[0], picture) > 8, "{what} has to show");
     }
 }
 

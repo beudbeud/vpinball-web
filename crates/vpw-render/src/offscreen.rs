@@ -282,6 +282,11 @@ impl Offscreen {
         self.flat.as_ref().map(|f| f.savings()).unwrap_or_default()
     }
 
+    /// Whether the last flat frame showed its still layers merged into one.
+    pub fn flat_layers_merged(&self) -> bool {
+        self.flat.as_ref().is_some_and(|f| f.merges_layers())
+    }
+
     pub fn flat_off(&mut self) {
         if let Some(flat) = &mut self.flat {
             flat.invalidate();

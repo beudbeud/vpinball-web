@@ -112,6 +112,9 @@ pub(crate) struct Resting {
     /// `None` where the scene is multisampled, or the depth of a picture
     /// cannot be read back.
     pipeline: Option<wgpu::RenderPipeline>,
+    /// Draws a picture into the sum of the still layers, or only the depth of a
+    /// solid piece.
+    merging: Option<wgpu::RenderPipeline>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
@@ -121,6 +124,8 @@ pub(crate) struct Resting {
     /// What the pictures were taken with: a frame without balls.
     seen_under: Option<Box<GpuFrame>>,
     pieces: Vec<Piece>,
+    /// Counts how often all the pictures lost their worth.
+    generation: u32,
     frames_since_round: u32,
     instances: Option<wgpu::Buffer>,
     sprites: u32,
@@ -171,10 +176,12 @@ impl Resting {
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ),
         };
-        let supported = samples == 1 && device.adapter_info().backend != wgpu::Backend::Gl;
-        let pipeline = supported.then(|| {
-            let shader = device.create_shader_module(wgpu::include_wgsl!("resting.wgsl"));
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let shader = supported(device, samples)
+            .then(|| device.create_shader_module(wgpu::include_wgsl!("resting.wgsl")));
+        let make =
+            |stage: &str, targets: &[Option<wgpu::ColorTargetState>]| {
+                let shader = shader.as_ref()?;
+                Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("vpw-resting"),
                 layout: Some(
                     &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -184,7 +191,7 @@ impl Resting {
                     }),
                 ),
                 vertex: wgpu::VertexState {
-                    module: &shader,
+                    module: shader,
                     entry_point: Some("vs_main"),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<GpuSprite>() as u64,
@@ -194,13 +201,9 @@ impl Resting {
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &shader,
+                    module: shader,
                     entry_point: Some(stage),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::COLOR,
-                    })],
+                    targets,
                     compilation_options: Default::default(),
                 }),
                 primitive: Default::default(),
@@ -214,11 +217,32 @@ impl Resting {
                 multisample: Default::default(),
                 multiview_mask: None,
                 cache: None,
+            }))
+            };
+        let pipeline = make(
+            stage,
+            &[Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::COLOR,
+            })],
+        );
+        let (stage, write_mask) = match kind {
+            Kind::Solid => ("fs_main", wgpu::ColorWrites::empty()),
+            Kind::SeeThrough => ("fs_merge", wgpu::ColorWrites::ALL),
+        };
+        let into_sum = super::still_layers::SUM_FORMATS.map(|format| {
+            Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask,
             })
         });
+        let merging = make(stage, &into_sum);
         Self {
             kind,
             pipeline,
+            merging,
             layout,
             sampler,
             format,
@@ -230,6 +254,7 @@ impl Resting {
             },
             seen_under: None,
             pieces: Vec::new(),
+            generation: 0,
             frames_since_round: 0,
             instances: None,
             sprites: 0,
@@ -237,8 +262,23 @@ impl Resting {
     }
 
     pub fn forget(&mut self) {
-        self.pieces.clear();
+        self.drop_pictures();
         self.atlas = None;
+    }
+
+    fn drop_pictures(&mut self) {
+        self.pieces.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Changes whenever pieces that look the same need new pictures.
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Whether a ball darkens a piece, which its picture cannot show.
+    pub fn is_shadowed(&self, piece: usize) -> bool {
+        self.pieces.get(piece).is_some_and(|p| p.shadowed)
     }
 
     pub fn pictured(&self) -> usize {
@@ -275,7 +315,9 @@ impl Resting {
             return;
         };
         if (0..dynamic.table_parts()).all(|piece| kind.looks(dynamic, piece).is_none()) {
-            self.forget();
+            if !self.pieces.is_empty() {
+                self.forget();
+            }
             self.sprites = 0;
             return;
         }
@@ -283,11 +325,11 @@ impl Resting {
         conditions.balls.fill([0.0; 4]);
         if self.seen_under.as_deref() != Some(&conditions) {
             self.seen_under = Some(Box::new(conditions));
-            self.pieces.clear();
+            self.drop_pictures();
         }
         let holds = |atlas: &Atlas| atlas.size == size && atlas.transmission == *transmission;
         if !self.atlas.as_ref().is_some_and(holds) {
-            self.pieces.clear();
+            self.drop_pictures();
             self.atlas = Some(self.atlas(device, size, transmission));
         }
         let mut atlas = self.atlas.as_mut().expect("made above");
@@ -396,7 +438,7 @@ impl Resting {
 
     /// Draws all the pictures at once.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        self.draw_instances(pass, std::iter::once(0..self.sprites));
+        self.draw_instances(pass, &self.pipeline, std::iter::once(0..self.sprites));
     }
 
     /// Draws the pictures of some of the pieces, which all have to have one, in
@@ -406,17 +448,34 @@ impl Resting {
         pass: &mut wgpu::RenderPass<'_>,
         pieces: impl Iterator<Item = usize>,
     ) {
+        self.draw_instances(pass, &self.pipeline, self.instances_of(pieces));
+    }
+
+    /// The same into the sum of the still layers.
+    pub fn merge_pieces(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pieces: impl Iterator<Item = usize>,
+    ) {
+        self.draw_instances(pass, &self.merging, self.instances_of(pieces));
+    }
+
+    fn instances_of(
+        &self,
+        pieces: impl Iterator<Item = usize>,
+    ) -> impl Iterator<Item = std::ops::Range<u32>> {
         let instances = pieces.map(|piece| self.pieces[piece].instance);
-        self.draw_instances(pass, instances.map(|instance| instance..instance + 1));
+        instances.map(|instance| instance..instance + 1)
     }
 
     fn draw_instances(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
+        pipeline: &Option<wgpu::RenderPipeline>,
         ranges: impl Iterator<Item = std::ops::Range<u32>>,
     ) {
         let (Some(pipeline), Some(atlas), Some(instances)) =
-            (&self.pipeline, &self.atlas, &self.instances)
+            (pipeline, &self.atlas, &self.instances)
         else {
             return;
         };
@@ -568,6 +627,12 @@ impl Atlas {
             dynamic.draw_layers(&mut pass, std::iter::once(index));
         }
     }
+}
+
+/// Whether still pieces can be pictured: not where the scene is multisampled,
+/// or the depth of a picture cannot be read back.
+pub(crate) fn supported(device: &wgpu::Device, samples: u32) -> bool {
+    samples == 1 && device.adapter_info().backend != wgpu::Backend::Gl
 }
 
 /// The size of a texture with room for so many screens, as far as the device

@@ -47,7 +47,7 @@ fn defaults() -> Value {
         },
         "launch": {
             "fullscreen": false, "screen": null, "dmd": false, "backglass": false,
-            "rotate": 0, "profile": "auto", "maxTexture": null, "pup": true, "rom": null,
+            "rotate": 0, "profile": "auto", "maxTexture": null, "pup": true, "grill": true, "rom": null,
             "compressTextures": null, "mipmaps": null,
         },
     })

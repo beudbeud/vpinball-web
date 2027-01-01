@@ -33,11 +33,10 @@ pub struct ReadTable {
     pub pictures: PreparedPictures,
 }
 
-/// `with_backglass` also decodes the picture for the backglass window.
 /// `pup_libraries` are the folders to look for a PuP pack in.
 pub fn read(
     path: PathBuf,
-    with_backglass: bool,
+    wanted: backglass::Wanted,
     pup_libraries: Vec<PathBuf>,
     head_video_width: u32,
     store: PictureStore,
@@ -55,23 +54,21 @@ pub fn read(
                 let mut backglass_video = vpw_table::rom::game_name(parsed.script())
                     .and_then(|game| pup::backglass_video(&game, &pup_libraries));
                 let from_video = backglass_video.as_deref().and_then(|video| {
-                    backglass::from_video(video, with_backglass, head_video_width)
+                    backglass::from_video(video, wanted.window, head_video_width)
                 });
                 if from_video.is_none() {
                     backglass_video = None;
                 }
-                if let Some(glass) =
-                    from_video.or_else(|| backglass::beside_table(&path, with_backglass))
-                {
+                if let Some(glass) = from_video.or_else(|| backglass::beside_table(&path, wanted)) {
                     backglass_display = glass.supplied.display;
                     head_backglass = Some(glass.on_head);
                     window_backglass = glass.in_window;
-                    window_display = glass.supplied.display;
+                    window_display = glass.window_display;
                     parsed.supply_backglass(glass.supplied);
                 }
                 let (vpx, mut scene, _) = parsed.into_player_scene();
                 let rom = vpw_table::rom::detect(&vpx.gamedata.code.string);
-                if with_backglass && window_backglass.is_none() {
+                if wanted.window && window_backglass.is_none() {
                     window_backglass = backglass::on_machine(&scene).map(LitBackglass::new);
                 }
                 log::info!("table read after {:.1?}", started.elapsed());

@@ -18,6 +18,8 @@ Options:
   --dmd[=<where>]         Show the score display in a window of its own
   --backglass[=<where>]   Show the table's backglass in a window of its own
   --no-pup                Leave out the backglass video of a PuP pack
+  --no-grill              Leave the speaker panel out of a .directb2s backglass,
+                          and show the score below it, as wide as the artwork
   --max-texture <pixels>  Shrink larger textures to this side, 2048 or more
                           (default: 2048 below 6 GB of memory, else 4096)
   --compress-textures     Hold textures compressed, in far less memory, for a
@@ -99,6 +101,7 @@ pub struct Options {
     pub dmd: Option<Placement>,
     pub backglass: Option<Placement>,
     pub without_pup: bool,
+    pub without_grill: bool,
     pub rotation: Option<Rotation>,
     pub view: Option<String>,
     pub max_texture: Option<u32>,
@@ -137,6 +140,7 @@ impl Options {
         match name {
             "fullscreen" => self.fullscreen |= switch()?,
             "pup" => self.without_pup |= !switch()?,
+            "grill" => self.without_grill |= !switch()?,
             "screen" => {
                 let screen = number()? as usize;
                 self.screen.get_or_insert(screen);
@@ -225,6 +229,7 @@ pub fn parse(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> Result<
             "--compress-textures" => options.compress_textures = Some(true),
             "--mipmaps" => options.mipmaps = Some(true),
             "--no-pup" => options.without_pup = true,
+            "--no-grill" => options.without_grill = true,
             "--rom" => options.rom = Some(value()?.into()),
             "--screen" => {
                 let screen = value()?;
@@ -324,13 +329,13 @@ mod tests {
         };
         let mistakes = options.complete(&serde_json::json!({
             "fullscreen": true, "screen": 0, "dmd": 1, "backglass": "800x600+0+0",
-            "maxTexture": 100, "pup": false, "rom": "my.zip", "profile": "auto", "rotate": 270,
+            "maxTexture": 100, "pup": false, "grill": false, "rom": "my.zip", "profile": "auto", "rotate": 270,
             "compressTextures": false, "mipmaps": true,
             "backgalss": true,
         }));
         assert_eq!(options.dmd, Some(Placement::Screen(2)));
         assert!(matches!(options.backglass, Some(Placement::Area { .. })));
-        assert!(options.fullscreen && options.without_pup);
+        assert!(options.fullscreen && options.without_pup && options.without_grill);
         assert_eq!(options.screen, Some(0));
         assert_eq!(options.rom, Some("tables/my.zip".into()));
         assert_eq!(options.rotation.map(|rotation| rotation.quarters), Some(3));

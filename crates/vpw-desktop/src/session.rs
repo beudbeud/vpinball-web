@@ -6,6 +6,7 @@ use std::sync::mpsc::Receiver;
 use vpw_render::prepared::{PictureLayout, PictureStore};
 use vpw_render::{DeviceOptions, GpuInitError, TableRenderer};
 
+use crate::backglass;
 use crate::files::{Folders, RomFiles};
 use crate::loading::{self, ReadTable};
 use crate::memory;
@@ -70,7 +71,11 @@ pub fn prepare(
     let player = Player::new(renderer, settings, folders, options.table.clone(), roms);
     let loading = loading::read(
         options.table.clone(),
-        options.backglass.is_some(),
+        backglass::Wanted {
+            window: options.backglass.is_some(),
+            window_without_score: options.dmd.is_some(),
+            without_grill: options.without_grill,
+        },
         pup_libraries,
         profile.head_video_width(),
         pictures,

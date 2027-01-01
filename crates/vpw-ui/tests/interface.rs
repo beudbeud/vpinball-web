@@ -665,6 +665,20 @@ fn a_paused_desktop_game_reaches_every_saved_setting() {
     send(&mut ui, "resize", json!({"width":1280,"height":720}));
     send(&mut ui, "activate", json!(["settings"]));
     assert_eq!(ui.state.screen, Screen::PauseSettings);
+    assert_eq!(ui.dispatch("activate", json!(["scope"])).unwrap(), "");
+    for (alone, label) in [(false, "For all tables"), (true, "For this table")] {
+        ui.state.model.settings_for_table = Some(alone);
+        let settings = ui.state.model.settings.clone();
+        let page = send(&mut ui, "settings", settings);
+        let nodes = page["nodes"].as_array().unwrap();
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n["id"] == "scope" && n["label"] == label)
+        );
+        let reply = send(&mut ui, "activate", json!(["scope"]));
+        assert_eq!(reply["effect"], json!(["scope"]));
+    }
     send(&mut ui, "activate", json!(["tab:launch"]));
 
     let mut seen = Vec::new();

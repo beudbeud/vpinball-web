@@ -247,6 +247,7 @@ impl Interface {
                 launch::change(&mut self.model.settings, arg);
                 return json!(["settings", self.model.settings]);
             }
+            "scope" if self.model.settings_for_table.is_some() => return json!(["scope"]),
             "export" if self.screen == Content => {
                 if let Some(row) = index {
                     return self.prepare_export(row);

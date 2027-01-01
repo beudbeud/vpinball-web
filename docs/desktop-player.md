@@ -50,8 +50,13 @@ needs what differs:
 ```
 
 The command line goes over both and is not saved. A change made in the menu is
-saved in the table's file if that already names the setting, and in
-`settings.json` otherwise.
+saved in the table's file if there is one, and in `settings.json` otherwise.
+Bindings and the performance monitor stay with `settings.json` unless the
+table's file names them.
+
+The button at the top of Settings in the pause menu says which: "For all tables"
+starts a file for this table, and "For this table" sets that file aside, as
+`My Table.settings.json.bak`.
 
 The pause menu leads to all of them, under Settings, Graphics and Audio. Keys,
 buttons, volumes, the camera and the graphics change at once; the Startup page,

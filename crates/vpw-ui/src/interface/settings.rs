@@ -156,11 +156,20 @@ pub fn draw(p: &mut Page, ui: &Interface) {
     let (m, tab, capture, page) = (&ui.model, ui.tab.as_str(), ui.capture.as_deref(), ui.index);
     let paused = ui.screen == Screen::PauseSettings;
     if paused {
-        p.header();
+        if let Some(alone) = m.settings_for_table {
+            let label = if alone {
+                "For this table"
+            } else {
+                "For all tables"
+            };
+            p.header_action("scope", label, "", 148.);
+        } else {
+            p.header();
+        }
         let back = p.nodes.iter_mut().find(|node| node.id == "back");
         back.unwrap().label = "Back to pause".into();
     } else {
-        p.header_action("content", "Content", "Back to the menu");
+        p.header_action("content", "Content", "Back to the menu", 88.);
     }
     let b = p.column();
     let x = b.origin.x;

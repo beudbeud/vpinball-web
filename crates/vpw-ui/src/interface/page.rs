@@ -185,14 +185,14 @@ impl Page {
     pub fn header(&mut self) {
         self.header_in(self.column());
     }
-    pub(super) fn header_action(&mut self, id: &str, label: &str, back: &str) {
+    pub(super) fn header_action(&mut self, id: &str, label: &str, back: &str, width: f32) {
         let b = self.column();
-        self.header_bar(b, 100.);
+        self.header_bar(b, width + 12.);
         self.arrow("back", back, Rect::new(b.origin.x, 16., 44., 42.));
         self.button(
             id,
             label,
-            Rect::new(b.origin.x + b.size.x - 88., 16., 88., 42.),
+            Rect::new(b.origin.x + b.size.x - width, 16., width, 42.),
             false,
         );
     }

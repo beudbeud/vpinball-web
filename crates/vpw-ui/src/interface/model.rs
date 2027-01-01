@@ -158,6 +158,8 @@ pub struct Model {
     pub catalog: Catalog,
     pub review: Option<Review>,
     pub settings: Value,
+    /// Whether changes are kept for this table alone, where a host can do that.
+    pub settings_for_table: Option<bool>,
     /// A device restriction, kept separate from the user's saved preference.
     pub occlusion_unavailable: bool,
     pub progress: String,

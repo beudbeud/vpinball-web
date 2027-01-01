@@ -210,6 +210,7 @@ impl Player {
                 "fullscreen": fullscreen, "width": size.x, "height": size.y,
             }),
         );
+        self.interface.state.model.settings_for_table = Some(self.settings.for_table_alone());
         self.interface.state.model.occlusion_unavailable =
             !self.renderer.supports_ambient_occlusion();
         let title = self.table_path.file_stem().unwrap_or_default();
@@ -334,6 +335,10 @@ impl Player {
                 self.change_settings(page["effect"][1].clone());
                 None
             }
+            "scope" => {
+                self.switch_settings_scope();
+                None
+            }
             "fullscreen" => Some(Request::ToggleFullscreen),
             "quit" => Some(Request::Quit),
             other => {
@@ -355,8 +360,25 @@ impl Player {
     }
 
     fn change_settings(&mut self, values: Value) {
-        let previous = std::mem::take(&mut self.settings.values);
+        let previous = self.settings.values.clone();
         self.settings.store(values);
+        self.apply_changes(&previous);
+    }
+
+    /// Keeps the settings for this table alone, or for every table again.
+    fn switch_settings_scope(&mut self) {
+        let previous = self.settings.values.clone();
+        if let Err(error) = self.settings.switch_scope() {
+            log::error!("the table's own settings file could not be changed: {error}");
+            self.interface.state.model.notice = "Settings file not writable".into();
+            return;
+        }
+        self.interface.state.model.settings_for_table = Some(self.settings.for_table_alone());
+        self.apply_changes(&previous);
+        self.dispatch("settings", self.settings.values.clone());
+    }
+
+    fn apply_changes(&mut self, previous: &Value) {
         let values = &self.settings.values;
         if previous["camera"] != values["camera"] {
             self.apply_view();

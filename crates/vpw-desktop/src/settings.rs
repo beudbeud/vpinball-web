@@ -64,7 +64,13 @@ pub struct Settings {
     pub profile: Profile,
     player: Layer,
     table: Option<Layer>,
+    /// Where the table's own file is, or would be.
+    table_path: PathBuf,
 }
+
+/// What belongs to the player rather than to a table. Only a table's file that
+/// names one of these is given its changes.
+const SAME_FOR_EVERY_TABLE: [&str; 3] = ["keys", "pad", "monitorMode"];
 
 /// One file, and what it says.
 struct Layer {
@@ -86,14 +92,17 @@ impl Settings {
             }),
             path: player,
         };
-        let table = read(&table).map(|values| {
+        let layer = read(&table).map(|values| {
             log::info!("this table has its own settings: {}", table.display());
             Layer {
-                path: table,
+                path: table.clone(),
                 values,
             }
         });
-        Self::layered(player, table, profile)
+        Self {
+            table_path: table,
+            ..Self::layered(player, layer, profile)
+        }
     }
 
     fn layered(player: Layer, table: Option<Layer>, asked: Option<Profile>) -> Self {
@@ -118,11 +127,44 @@ impl Settings {
             profile,
             player,
             table,
+            table_path: PathBuf::new(),
         }
     }
 
-    /// Saves what the player has just changed: in the table's file where that
-    /// has a say, or else for every table.
+    /// Whether changes are kept for this table alone.
+    pub fn for_table_alone(&self) -> bool {
+        self.table.is_some()
+    }
+
+    /// Starts a file for the table, or sets it aside and returns to what every
+    /// table has.
+    pub fn switch_scope(&mut self) -> std::io::Result<()> {
+        if let Some(table) = &self.table {
+            let mut aside = table.path.as_os_str().to_owned();
+            aside.push(".bak");
+            std::fs::rename(&table.path, aside)?;
+            let player = Layer {
+                path: self.player.path.clone(),
+                values: self.player.values.clone(),
+            };
+            let table_path = std::mem::take(&mut self.table_path);
+            *self = Self {
+                table_path,
+                ..Self::layered(player, None, None)
+            };
+        } else {
+            let values = json!({});
+            crate::files::write_whole(&self.table_path, format!("{values}\n").as_bytes())?;
+            self.table = Some(Layer {
+                path: self.table_path.clone(),
+                values,
+            });
+        }
+        Ok(())
+    }
+
+    /// Saves what the player has just changed: in the table's file if it has
+    /// one, or else for every table.
     pub fn store(&mut self, values: Value) {
         let mut changes = Vec::new();
         changed(&self.values, &values, &mut Vec::new(), &mut changes);
@@ -130,7 +172,10 @@ impl Settings {
         let (mut player_changed, mut table_changed) = (false, false);
         for (keys, value) in changes {
             match &mut self.table {
-                Some(table) if lookup(&table.values, &keys).is_some() => {
+                Some(table)
+                    if !SAME_FOR_EVERY_TABLE.contains(&keys[0].as_str())
+                        || lookup(&table.values, &keys).is_some() =>
+                {
                     set(&mut table.values, &keys, value);
                     table_changed = true;
                 }
@@ -339,7 +384,35 @@ mod tests {
     }
 
     #[test]
-    fn a_change_is_saved_where_the_value_came_from() {
+    fn a_table_can_be_given_settings_of_its_own() {
+        let folder = std::env::temp_dir().join(format!("vpinball-scope-{}", std::process::id()));
+        let (player, table) = (folder.join("settings.json"), folder.join("t.settings.json"));
+        let mut settings = Settings::load(player.clone(), table.clone(), None);
+        assert!(!settings.for_table_alone());
+        settings.switch_scope().unwrap();
+        assert!(settings.for_table_alone());
+
+        let mut values = settings.values.clone();
+        values["launch"]["grill"] = json!(false);
+        values["keys"]["start"] = json!("KeyS");
+        settings.store(values);
+        assert_eq!(read(&table).unwrap(), json!({"launch": {"grill": false}}));
+        let for_all = read(&player).unwrap();
+        assert_eq!(for_all["launch"]["grill"], true);
+        assert_eq!(for_all["keys"]["start"], "KeyS");
+
+        settings.switch_scope().unwrap();
+        let set_aside = folder.join("t.settings.json.bak").exists();
+        let gone = !table.exists();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(set_aside && gone && !settings.for_table_alone());
+        assert_eq!(settings.values["launch"]["grill"], true);
+        assert_eq!(settings.values["keys"]["start"], "KeyS");
+        assert_eq!(settings.table_path, table);
+    }
+
+    #[test]
+    fn a_change_is_saved_for_the_table_that_has_a_file() {
         let folder = std::env::temp_dir().join(format!("vpinball-settings-{}", std::process::id()));
         let table = beside_table(&folder.join("My Table 1.2.vpx"));
         assert!(table.ends_with("My Table 1.2.settings.json"));
@@ -352,12 +425,17 @@ mod tests {
         let mut values = settings.values.clone();
         values["volume"] = json!(0.2);
         values["camera"] = json!("front");
+        values["monitorMode"] = json!("full");
         values["graphics"]["bloom"] = json!(true);
         settings.store(values);
         let (player, table) = (read(&player).unwrap(), read(&table).unwrap());
         std::fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(table, json!({"volume": 0.2, "graphics": {"bloom": true}}));
-        assert_eq!(player["camera"], "front");
+        assert_eq!(
+            table,
+            json!({"volume": 0.2, "camera": "front", "graphics": {"bloom": true}})
+        );
+        assert_eq!(player["camera"], "perspective");
+        assert_eq!(player["monitorMode"], "full");
         assert_eq!(player["volume"], 0.7, "the other tables keep their volume");
         assert!(player["graphics"].is_null());
     }

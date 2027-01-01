@@ -170,7 +170,7 @@ pub(super) fn draw(p: &mut Page, m: &Model, index: usize) {
         p.header();
         p.nodes.iter_mut().find(|n| n.id == "back").unwrap().label = "Back to content".into();
     } else {
-        p.header_action("home", "Library", "Back to settings");
+        p.header_action("home", "Library", "Back to settings", 88.);
     }
     let col = p.column();
     let x = col.origin.x;

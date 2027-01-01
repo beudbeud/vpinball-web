@@ -419,6 +419,19 @@ impl SceneImages {
 }
 
 impl GpuScene {
+    /// Shows or hides the score display on the machine's head. Says whether
+    /// that changed anything.
+    pub fn show_machine_display(&mut self, shown: bool) -> bool {
+        let mut changed = false;
+        for batch in &mut self.batches {
+            if batch.image == vpw_table::backbox::DISPLAY_IMAGE && batch.hidden == shown {
+                batch.hidden = !shown;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Uploads a scene. `layout` has to be group 1 of the pipeline.
     pub fn upload(
         device: &wgpu::Device,

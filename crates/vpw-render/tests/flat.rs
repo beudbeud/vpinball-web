@@ -227,6 +227,48 @@ fn the_flat_photograph_matches_the_render() {
 }
 
 #[test]
+fn a_hidden_score_display_stays_out_of_the_flat_frame() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut scene = floor_with_lamp();
+    scene.lights.clear();
+    let camera = top_down();
+    gpu.set_bloom(0.0);
+    gpu.upload_lights(&scene);
+    let bare = gpu.upload(&scene);
+    gpu.flat_on(&bare, &camera);
+    let without = gpu.render(&bare, &camera);
+
+    // A display lying on the floor, in view of the camera.
+    let mut display = scene.meshes[0].clone();
+    for vertex in &mut display.vertices {
+        vertex.pos = [vertex.pos[0] * 0.4, vertex.pos[1] * 0.4, 20.0];
+    }
+    display.image = vpw_table::backbox::DISPLAY_IMAGE.into();
+    display.kind = MeshKind::Backbox;
+    scene.meshes.push(display);
+    scene.images.push(vpw_table::geometry::Image {
+        name: vpw_table::backbox::DISPLAY_IMAGE.into(),
+        encoded: None,
+        rgba: Some([255, 120, 0, 255].repeat(64)),
+        width: 8,
+        height: 8,
+        alpha_test: -1.0,
+        has_alpha: true,
+        redrawn: true,
+    });
+    let mut uploaded = gpu.upload(&scene);
+    gpu.flat_on(&uploaded, &camera);
+    let shown = gpu.render(&uploaded, &camera);
+    assert!(mean_diff(&without, &shown) > 1.0, "the display is in view");
+
+    assert!(uploaded.show_machine_display(false));
+    gpu.flat_on(&uploaded, &camera);
+    let hidden = gpu.render(&uploaded, &camera);
+    gpu.flat_off();
+    assert!(worst_diff(&without, &hidden) <= 1);
+}
+
+#[test]
 fn a_lamp_switches_in_the_flat_world() {
     let Some(mut gpu) = gpu() else { return };
     let scene = floor_with_lamp();

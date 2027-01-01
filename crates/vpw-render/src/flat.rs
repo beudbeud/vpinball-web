@@ -265,10 +265,12 @@ fn share_of(photographs: usize) -> wgpu::Color {
 }
 
 /// The batches the photograph excludes and the live pass draws instead: the
-/// head's score display and its glass, whose pictures change during play.
+/// head's score display and its glass, whose pictures change during play. What
+/// is hidden belongs to neither.
 fn is_live(b: &crate::scene::Batch) -> bool {
-    vpw_table::backbox::is_score_image(&b.image)
-        || (b.backbox && b.image == vpw_table::backglass::BACKGLASS_IMAGE)
+    !b.hidden
+        && (vpw_table::backbox::is_score_image(&b.image)
+            || (b.backbox && b.image == vpw_table::backglass::BACKGLASS_IMAGE))
 }
 
 impl Flat {

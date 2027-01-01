@@ -779,14 +779,7 @@ impl TableRenderer {
     /// they are part of its artwork.
     pub fn show_machine_display(&mut self, shown: bool) {
         let Some(scene) = &mut self.scene else { return };
-        let mut changed = false;
-        for batch in &mut scene.batches {
-            if batch.image == vpw_table::backbox::DISPLAY_IMAGE && batch.hidden == shown {
-                batch.hidden = !shown;
-                changed = true;
-            }
-        }
-        if changed {
+        if scene.show_machine_display(shown) {
             self.reflection_cache.invalidate();
             self.invalidate_flat();
         }

@@ -1658,13 +1658,6 @@ impl TableRenderer {
             .then(|| self.post.scene_area(viewport.is_some()));
         self.post
             .set_backdrop(&self.gpu.device, &self.pipeline.backdrop_layout, backdrop);
-        let smoothed = self
-            .flat
-            .as_ref()
-            .filter(|_| self.flat_on && self.samples() == 1)
-            .zip(self.dynamic.as_ref())
-            .map(|(flat, dynamic)| flat.moving_areas(projection, dynamic));
-        self.post.set_smoothed(smoothed.unwrap_or_default());
 
         let frame = self.gpu.acquire()?;
         let Some(frame) = frame else { return Ok(false) };

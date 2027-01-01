@@ -599,13 +599,6 @@ impl Offscreen {
         let backdrop = self.backdrop.as_ref().map(|glass| glass.binding.clone());
         self.post
             .set_backdrop(&self.device, &self.pipeline.backdrop_layout, backdrop);
-        let smoothed = self
-            .flat
-            .as_ref()
-            .filter(|_| self.samples == 1)
-            .zip(self.dynamic.as_ref())
-            .map(|(flat, dynamic)| flat.moving_areas(camera.view_projection(aspect), dynamic));
-        self.post.set_smoothed(smoothed.unwrap_or_default());
 
         let view = self
             .color

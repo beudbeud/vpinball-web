@@ -96,27 +96,29 @@ fn cut_off(in : VsOut) -> @location(0) vec4<f32> {
 // — it falls out of the first pair.
 
 // 39 x 39, for the bloom. `FBShader.hlsl:839`.
-const WIDE_OFFSET = array<f32, 10>(
-     0.66063,  2.46625,  4.43946,  6.41301,  8.38706,
-    10.36173, 12.33715, 14.31341, 16.29062, 18.26884
-);
-const WIDE_WEIGHT = array<f32, 10>(
-    0.13669, 0.15600, 0.10738, 0.05971, 0.02682,
-    0.00973, 0.00285, 0.00067, 0.00013, 0.00002
-);
-
+// Written out below: a small GPU reads an array of constants from memory, for
+// every tap of every pixel.
 // 19 x 19, for the light that comes through the plastics. `FBShader.hlsl:714`.
 const NARROW_OFFSET = array<f32, 5>(0.65323, 2.42572, 4.36847, 6.31470, 8.26547);
 const NARROW_WEIGHT = array<f32, 5>(0.19923, 0.18937, 0.08396, 0.02337, 0.00408);
 
+fn tap_pair(uv : vec2<f32>, offset : vec2<f32>) -> vec3<f32> {
+    return textureSampleLevel(source, samp, uv + offset, 0.0).rgb
+         + textureSampleLevel(source, samp, uv - offset, 0.0).rgb;
+}
+
 fn blur_wide(uv : vec2<f32>, axis : vec2<f32>) -> vec3<f32> {
-    var result = vec3<f32>(0.0);
-    for (var i = 0; i < 10; i++) {
-        let d = axis * post.texel.xy * WIDE_OFFSET[i];
-        result += (textureSample(source, samp, uv + d).rgb
-                 + textureSample(source, samp, uv - d).rgb) * WIDE_WEIGHT[i];
-    }
-    return result;
+    let step = axis * post.texel.xy;
+    return tap_pair(uv, step * 0.66063) * 0.13669
+         + tap_pair(uv, step * 2.46625) * 0.15600
+         + tap_pair(uv, step * 4.43946) * 0.10738
+         + tap_pair(uv, step * 6.41301) * 0.05971
+         + tap_pair(uv, step * 8.38706) * 0.02682
+         + tap_pair(uv, step * 10.36173) * 0.00973
+         + tap_pair(uv, step * 12.33715) * 0.00285
+         + tap_pair(uv, step * 14.31341) * 0.00067
+         + tap_pair(uv, step * 16.29062) * 0.00013
+         + tap_pair(uv, step * 18.26884) * 0.00002;
 }
 
 fn blur_narrow(uv : vec2<f32>, axis : vec2<f32>) -> vec3<f32> {
@@ -169,35 +171,4 @@ fn on_screen(scene : vec3<f32>, uv : vec2<f32>) -> vec4<f32> {
         c += textureSampleLevel(overlay, samp, uv, 0.0).rgb;
     }
     return vec4<f32>(map_scene(c * post.params.y, u32(post.params.w)), 1.0);
-}
-
-// How bright a pixel of the scene looks, from none to one.
-fn brightness(uv : vec2<f32>) -> f32 {
-    let light = dot(textureSampleLevel(source, samp, uv, 0.0).rgb,
-                    vec3<f32>(0.299, 0.587, 0.114) * post.params.y);
-    return light / (1.0 + light);
-}
-
-// The composite with stairs smoothed out, for pieces drawn with one sample in
-// each pixel. The short half of FXAA, by Timothy Lottes: blur along an edge
-// and never across it.
-@fragment
-fn composite_smoothed(in : VsOut) -> @location(0) vec4<f32> {
-    let d = post.texel.xy;
-    let nw = brightness(in.uv - d);
-    let ne = brightness(in.uv + vec2<f32>(d.x, -d.y));
-    let sw = brightness(in.uv + vec2<f32>(-d.x, d.y));
-    let se = brightness(in.uv + d);
-    let most = max(max(nw, ne), max(sw, se));
-    let least = min(min(nw, ne), min(sw, se));
-    var along = vec2<f32>(0.0);
-    if (most - least > max(0.03, most * 0.125)) {
-        along = vec2<f32>(sw + se - nw - ne, nw + sw - ne - se);
-        let calm = (nw + ne + sw + se) * 0.03125 + 0.0078125;
-        along = clamp(along / (min(abs(along.x), abs(along.y)) + calm),
-                      vec2<f32>(-1.25), vec2<f32>(1.25)) * d;
-    }
-    let mixed = 0.5 * (textureSampleLevel(source, samp, in.uv - along, 0.0).rgb
-                     + textureSampleLevel(source, samp, in.uv + along, 0.0).rgb);
-    return on_screen(mixed, in.uv);
 }

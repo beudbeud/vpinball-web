@@ -1393,27 +1393,6 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         })))
     }
 
-    /// Where the solid pieces that move are drawn. The photograph has smooth
-    /// edges already, and theirs still need it. The smallest come first, up to
-    /// a quarter of the picture in all.
-    pub(crate) fn moving_areas(&self, vp: Mat4, dynamic: &DynamicParts) -> Vec<[u32; 4]> {
-        let Some(baked) = self.baked.as_ref().filter(|_| self.ready()) else {
-            return Vec::new();
-        };
-        let areas = dynamic
-            .solid_boxes()
-            .map(|bounds| Self::occupied_pixels(vp, std::iter::once(bounds), baked.size));
-        let mut areas = merged(areas);
-        areas.sort_by_key(|&area| pixels(area));
-        let most = u64::from(baked.size.0) * u64::from(baked.size.1) / 4;
-        let mut total = 0;
-        areas.retain(|&area| {
-            total += pixels(area);
-            total <= most
-        });
-        areas
-    }
-
     /// The flat frame: the photograph, the lamps at their live levels, and
     /// everything that genuinely moves drawn live over it. Runs inside the
     /// caller's encoder, into the scene's HDR buffer — bloom and tone mapping

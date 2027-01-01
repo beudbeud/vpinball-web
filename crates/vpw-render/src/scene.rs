@@ -784,6 +784,10 @@ fn sampler(device: &wgpu::Device, mode: wgpu::AddressMode) -> wgpu::Sampler {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        // The side of a tower is narrow on the screen and not in its picture.
+        // Without this it is read from a copy small enough for the narrow way,
+        // blurred and mixed with its neighbours in the picture.
+        anisotropy_clamp: 4,
         ..Default::default()
     })
 }

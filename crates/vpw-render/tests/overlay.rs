@@ -318,22 +318,31 @@ fn a_flat_table_keeps_the_backdrop_all_around_it() {
     let gpu_scene = gpu.upload(&scene);
     gpu.upload_flashers(&scene);
     let camera = camera();
-    let whole = gpu.render(&gpu_scene, &camera);
-    gpu.flat_on(&gpu_scene, &camera);
-    // With bloom everything goes through the scene; without, only the table.
-    for bloom in [0.0, 0.01] {
+    // The bloom reaches beyond the table, and a smaller scene is stretched.
+    for (scale, bloom) in [(1.0, 0.0), (1.0, 0.01), (0.8, 0.0), (0.8, 0.01)] {
+        gpu.flat_off();
+        gpu.set_render_scale(scale);
+        gpu.set_bloom(0.0);
+        let whole = gpu.render(&gpu_scene, &camera);
+        gpu.flat_on(&gpu_scene, &camera);
         gpu.set_bloom(bloom);
         let flat = gpu.render(&gpu_scene, &camera);
         let corner = pixel(&flat, 2, 2);
         assert!(corner[1] > 60, "no backdrop in the corner: {corner:?}");
+        // Stretching blurs the steps of the picture, outside of the table not.
+        let most = if scale < 1.0 { 12 } else { 3 };
         let furthest = whole
             .iter()
             .zip(&flat)
             .map(|(a, b)| a.abs_diff(*b))
             .max()
             .unwrap();
-        assert!(furthest <= 3, "bloom {bloom}: off by {furthest}");
+        assert!(
+            furthest <= most,
+            "scale {scale}, bloom {bloom}: off by {furthest}"
+        );
     }
+    gpu.set_render_scale(1.0);
     // The other tests share this device.
     gpu.flat_off();
     scene.flashers.clear();

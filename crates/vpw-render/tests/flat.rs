@@ -326,11 +326,12 @@ fn the_empty_part_of_a_flat_frame_is_the_rendered_one() {
         ToneMapper::Filmic,
         ToneMapper::Neutral,
     ] {
-        check_the_empty_part(tone_mapper);
+        check_the_empty_part(tone_mapper, 0.0);
     }
+    check_the_empty_part(ToneMapper::Reinhard, 1.0);
 }
 
-fn check_the_empty_part(tone_mapper: vpw_table::geometry::ToneMapper) {
+fn check_the_empty_part(tone_mapper: vpw_table::geometry::ToneMapper, bloom: f32) {
     let Some(mut held) = gpu() else { return };
     let gpu = &mut *held;
     let mut scene = floor_with_lamp();
@@ -344,7 +345,7 @@ fn check_the_empty_part(tone_mapper: vpw_table::geometry::ToneMapper) {
     let uploaded = gpu.upload(&scene);
     gpu.upload_lights(&scene);
     gpu.upload_dynamic(&scene, &[]);
-    gpu.set_bloom(0.0);
+    gpu.set_bloom(bloom);
     let ball = Mat4::from_scale_rotation_translation(
         Vec3::splat(150.0),
         vpw_math::Quat::IDENTITY,
@@ -1077,31 +1078,4 @@ fn two_lamps_switch_on_their_own() {
         let diff = mean_diff(real, flat);
         assert!(diff < 0.5, "mean difference {diff:.3}");
     }
-}
-
-/// With one sample in each pixel a moving piece has stairs for edges, which
-/// the way to the screen makes up for.
-#[test]
-fn a_moving_piece_has_smooth_edges() {
-    let _others = gpu();
-    let camera = top_down();
-    let mut pictures = Vec::new();
-    for (samples, flat) in [(4, true), (1, false), (1, true)] {
-        let gpu = pollster::block_on(Offscreen::with_samples(W, H, Some(samples)));
-        let Ok(mut gpu) = gpu else { return };
-        let scene = floor_with_lamp();
-        let uploaded = gpu.upload(&scene);
-        gpu.upload_lights(&scene);
-        gpu.upload_dynamic(&scene, &[toy(Vec3::new(-250.0, 0.0, 100.0))]);
-        gpu.set_bloom(0.0);
-        let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
-        dynamic.set_part_tint(0, [6.0, 6.0, 6.0]);
-        if flat {
-            gpu.flat_on(&uploaded, &camera);
-        }
-        pictures.push(gpu.render(&uploaded, &camera));
-    }
-    let [fine, stairs, smoothed] = [0, 1, 2].map(|i| &pictures[i]);
-    let (before, after) = (mean_diff(fine, stairs), mean_diff(fine, smoothed));
-    assert!(after < before * 0.7, "{before:.3} before, {after:.3} after");
 }

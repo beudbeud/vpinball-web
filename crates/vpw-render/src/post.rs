@@ -69,6 +69,9 @@ const DOWNSCALE: u32 = 4;
 /// How far the blur carries transmitted light, in pixels of the scene.
 pub(crate) const TRANSMISSION_SPREAD: u32 = 10 * DOWNSCALE;
 
+/// The same for the bloom.
+const BLOOM_SPREAD: u32 = 20 * DOWNSCALE;
+
 /// How much smaller the reflection probe is. See [`Post::targets`].
 const REFLECTION_DOWNSCALE: u32 = 2;
 
@@ -209,9 +212,6 @@ pub struct Post {
     narrow_h: wgpu::RenderPipeline,
     narrow_v: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
-    composite_smoothed: wgpu::RenderPipeline,
-    /// See [`Post::set_smoothed`].
-    smoothed: Vec<[u32; 4]>,
     /// See [`Post::set_occupied`].
     occupied: Option<[u32; 4]>,
     /// What the scene is cleared to.
@@ -416,12 +416,6 @@ impl Post {
             narrow_h: make("vpw-post-narrow-h", "narrow_h", format),
             narrow_v: make("vpw-post-narrow-v", "narrow_v", format),
             composite: make("vpw-post-composite", "composite", output_format),
-            composite_smoothed: make(
-                "vpw-post-composite-smoothed",
-                "composite_smoothed",
-                output_format,
-            ),
-            smoothed: Vec::new(),
             occupied: None,
             empty: wgpu::Color::BLACK,
             backdrop: None,
@@ -799,14 +793,11 @@ impl Post {
     /// The pixels of the scene that reach the output. The rest of the output
     /// gets the backdrop on its own.
     pub(crate) fn scene_area(&self, in_viewport: bool) -> [u32; 4] {
-        self.occupied
+        self.lit_area()
             .filter(|_| !in_viewport && self.occupied_output().is_some())
+            // An output pixel at the edge is mixed from the ones around it.
+            .map(|area| grown(area, 2, self.scene_size()))
             .unwrap_or([0, 0, self.hdr.width, self.hdr.height])
-    }
-
-    /// The pixels of the scene whose edges are smoothed on the way out.
-    pub(crate) fn set_smoothed(&mut self, areas: Vec<[u32; 4]>) {
-        self.smoothed = areas;
     }
 
     /// The color of the empty part of the output.
@@ -819,10 +810,17 @@ impl Post {
         wgpu::Color { r, g, b, a: 1.0 }
     }
 
-    /// The occupied pixels on the output, when nothing spreads out of them.
+    /// The occupied pixels of the scene, and the ones their bloom reaches.
+    fn lit_area(&self) -> Option<[u32; 4]> {
+        let spread = if self.strength > 0.0 { BLOOM_SPREAD } else { 0 };
+        self.occupied
+            .map(|area| grown(area, spread, self.scene_size()))
+    }
+
+    /// The same on the output, when nothing else spreads out of them.
     fn occupied_output(&self) -> Option<[u32; 4]> {
-        let area = self.occupied?;
-        if self.strength > 0.0 || self.ao_scale > 0.0 {
+        let area = self.lit_area()?;
+        if self.ao_scale > 0.0 {
             return None;
         }
         Some(scaled_area(
@@ -867,21 +865,8 @@ impl Post {
         queue.write_buffer(&self.uniforms[1], 0, bytemuck::bytes_of(&small));
     }
 
-    /// Runs one post pass: a full-screen triangle from `bind` into `target`.
-    fn quad(
-        encoder: &mut wgpu::CommandEncoder,
-        label: &str,
-        target: &wgpu::TextureView,
-        pipeline: &wgpu::RenderPipeline,
-        bind: &wgpu::BindGroup,
-    ) {
-        let mut pass = Self::begin(encoder, label, target, None, None, wgpu::Color::TRANSPARENT);
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind, &[]);
-        pass.draw(0..3, 0..1);
-    }
-
-    /// The same for a few areas of the target. The rest is cleared.
+    /// Runs one post pass from `bind` into a few areas of the target. The rest is
+    /// cleared.
     fn quads(
         encoder: &mut wgpu::CommandEncoder,
         label: &str,
@@ -907,16 +892,9 @@ impl Post {
             return vec![[0, 0, small.0, small.1]];
         };
         let scene = self.scene_size();
-        let spread = TRANSMISSION_SPREAD;
-        let grown = |[x, y, width, height]: [u32; 4]| {
-            let (left, top) = (x.saturating_sub(spread), y.saturating_sub(spread));
-            let right = (x + width + spread).min(scene.0);
-            let bottom = (y + height + spread).min(scene.1);
-            [left, top, right - left, bottom - top]
-        };
         behind
             .into_iter()
-            .map(|area| scaled_area(grown(area), scene, small))
+            .map(|area| scaled_area(grown(area, TRANSMISSION_SPREAD, scene), scene, small))
             .collect()
     }
 
@@ -979,26 +957,36 @@ impl Post {
         if self.strength == 0.0 {
             return;
         }
-        Self::quad(
+        // What is around the table is no brighter than a picture.
+        let small = (self.bloom.width, self.bloom.height);
+        let in_bloom = |area: Option<[u32; 4]>| {
+            let area = area.map(|area| scaled_area(area, self.scene_size(), small));
+            [area.unwrap_or([0, 0, small.0, small.1])]
+        };
+        let (bright, lit) = (in_bloom(self.occupied), in_bloom(self.lit_area()));
+        Self::quads(
             encoder,
             "vpw-bloom-cutoff",
             &self.bloom.view,
             &self.cut_off,
             self.from_hdr.as_ref().expect("built on resize"),
+            &bright,
         );
-        Self::quad(
+        Self::quads(
             encoder,
             "vpw-bloom-h",
             &self.scratch.view,
             &self.wide_h,
             self.from_bloom.as_ref().expect("built on resize"),
+            &lit,
         );
-        Self::quad(
+        Self::quads(
             encoder,
             "vpw-bloom-v",
             &self.bloom.view,
             &self.wide_v,
             self.from_scratch.as_ref().expect("built on resize"),
+            &lit,
         );
     }
 
@@ -1044,21 +1032,7 @@ impl Post {
             pass.set_scissor_rect(x, y, width, height);
         }
         pass.draw(0..3, 0..1);
-        let smoothed: &[_] = if viewport.is_none() {
-            &self.smoothed
-        } else {
-            &[]
-        };
-        if !smoothed.is_empty() {
-            pass.set_pipeline(&self.composite_smoothed);
-        }
-        for &area in smoothed {
-            let scene = (self.hdr.width, self.hdr.height);
-            let [x, y, width, height] = scaled_area(area, scene, self.full);
-            pass.set_scissor_rect(x, y, width, height);
-            pass.draw(0..3, 0..1);
-        }
-        if occupied.is_some() || !smoothed.is_empty() {
+        if occupied.is_some() {
             pass.set_scissor_rect(0, 0, self.full.0, self.full.1);
         }
         pass
@@ -1099,6 +1073,14 @@ fn outside(
     ]
     .into_iter()
     .filter(|[_, _, width, height]| *width > 0 && *height > 0)
+}
+
+/// An area with as much around it as there is room for.
+fn grown([x, y, width, height]: [u32; 4], by: u32, (most_x, most_y): (u32, u32)) -> [u32; 4] {
+    let (left, top) = (x.saturating_sub(by), y.saturating_sub(by));
+    let right = (x + width + by).min(most_x);
+    let bottom = (y + height + by).min(most_y);
+    [left, top, right - left, bottom - top]
 }
 
 /// Pixels of one picture on another of a different size, rounded outwards and

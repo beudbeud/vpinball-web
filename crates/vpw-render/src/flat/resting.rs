@@ -8,12 +8,17 @@
 //! Pieces that can be seen through are pictured apart from the solid ones.
 //! Their pictures carry how much they cover and how much light from behind they
 //! let through, and are drawn in their place among the other layers.
+//!
+//! So are the layers of light a table brought baked, where they lie on a piece
+//! that could move. Each is pictured in white and shown at the level of its
+//! lamp, and as the mean of photographs a fraction of a pixel apart: baked light
+//! is full of detail finer than a pixel.
 
-use super::Flat;
+use super::{Flat, WITHIN_PIXEL, share_of};
 use crate::dynamic::DynamicParts;
 use crate::pipeline::{DEPTH_FORMAT, TablePipeline};
 use crate::scene::GpuFrame;
-use vpw_math::{Mat4, Vec3};
+use vpw_math::{Mat4, Vec2, Vec3};
 
 /// How many frames a piece has to keep still, and how many there are at least
 /// between two rounds of photographs.
@@ -48,7 +53,7 @@ struct GpuSprite {
     rect: [f32; 4],
     /// From a pixel of the screen to the one of the atlas.
     offset: [i32; 2],
-    fade: f32,
+    fade: [f32; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -71,15 +76,20 @@ struct Piece {
     instance: u32,
     /// A ball is close enough to darken it, which its picture cannot show.
     shadowed: bool,
+    /// A light that is off.
+    dark: bool,
 }
 
 impl Piece {
     fn is_due(&self) -> bool {
-        self.looks.is_some() && self.still_frames >= self.patience && self.sprite.is_none()
+        self.looks.is_some()
+            && !self.dark
+            && self.still_frames >= self.patience
+            && self.sprite.is_none()
     }
 
     fn shown_sprite(&self) -> Option<Sprite> {
-        self.sprite.filter(|_| !self.shadowed)
+        self.sprite.filter(|_| !self.shadowed && !self.dark)
     }
 }
 
@@ -88,13 +98,23 @@ impl Piece {
 pub(crate) enum Kind {
     Solid,
     SeeThrough,
+    Light,
 }
 
 impl Kind {
-    fn looks(self, dynamic: &DynamicParts, piece: usize) -> Option<Looks> {
+    fn looks(self, dynamic: &DynamicParts, piece: usize, ball_shadows: bool) -> Option<Looks> {
         match self {
             Self::Solid => dynamic.looks(piece),
             Self::SeeThrough => dynamic.see_through_looks(piece),
+            Self::Light => dynamic.light_looks(piece, ball_shadows),
+        }
+    }
+
+    /// How much of its picture a piece shows.
+    fn fade(self, dynamic: &DynamicParts, piece: usize) -> [f32; 3] {
+        match self {
+            Self::Solid | Self::SeeThrough => [dynamic.fade(piece); 3],
+            Self::Light => dynamic.layer_level(piece).unwrap_or_default(),
         }
     }
 }
@@ -106,6 +126,8 @@ struct Atlas {
     /// How much light from behind comes through, for see-through pieces.
     through: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
+    /// What each photograph of light is sorted with.
+    scratch_depth: Option<wgpu::TextureView>,
     bind: wgpu::BindGroup,
     /// The light from behind that `bind` reads.
     transmission: wgpu::TextureView,
@@ -185,11 +207,20 @@ impl Resting {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let (stage, blend) = match kind {
             Kind::Solid => ("fs_main", None),
-            Kind::SeeThrough => (
-                "fs_see_through",
-                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            Kind::SeeThrough => ("fs_see_through", over),
+            Kind::Light => (
+                "fs_light",
+                Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::REPLACE,
+                }),
             ),
         };
         let shader = supported(device, samples)
@@ -211,7 +242,7 @@ impl Resting {
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<GpuSprite>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Sint32x2, 2 => Float32],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Sint32x2, 2 => Float32x3],
                     })],
                     compilation_options: Default::default(),
                 },
@@ -224,7 +255,7 @@ impl Resting {
                 primitive: Default::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
+                    depth_write_enabled: Some(kind != Kind::Light),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
@@ -242,9 +273,10 @@ impl Resting {
                 write_mask: wgpu::ColorWrites::COLOR,
             })],
         );
-        let (stage, write_mask) = match kind {
-            Kind::Solid => ("fs_main", wgpu::ColorWrites::empty()),
-            Kind::SeeThrough => ("fs_merge", wgpu::ColorWrites::ALL),
+        let (stage, blend, write_mask) = match kind {
+            Kind::Solid => ("fs_main", None, wgpu::ColorWrites::empty()),
+            Kind::SeeThrough => ("fs_merge", over, wgpu::ColorWrites::ALL),
+            Kind::Light => ("fs_merge_light", over, wgpu::ColorWrites::ALL),
         };
         let into_sum = super::still_layers::SUM_FORMATS.map(|format| {
             Some(wgpu::ColorTargetState {
@@ -265,7 +297,7 @@ impl Resting {
             // Ramps and plastics overlap a lot.
             screens: match kind {
                 Kind::Solid => 1,
-                Kind::SeeThrough => 2,
+                Kind::SeeThrough | Kind::Light => 2,
             },
             seen_under: None,
             pieces: Vec::new(),
@@ -308,7 +340,8 @@ impl Resting {
     }
 
     /// Drops the pictures that no longer hold and takes the ones that are due.
-    /// `frame` is the uniform the pieces are drawn with.
+    /// `frame` is the uniform the pieces are drawn with, and `elsewhere` tells the
+    /// layers of light that are in the photographs of their lamps.
     #[expect(clippy::too_many_arguments, reason = "a pass of its own")]
     pub fn update(
         &mut self,
@@ -320,16 +353,22 @@ impl Resting {
         camera: Mat4,
         size: (u32, u32),
         transmission: &wgpu::TextureView,
+        elsewhere: &[bool],
     ) {
         let kind = self.kind;
         let studio = match kind {
             Kind::Solid => Some(&pipeline.dynamic_opaque),
             Kind::SeeThrough => pipeline.dynamic_pictured.as_ref(),
+            Kind::Light => Some(&pipeline.dynamic_pictured_light[0]),
         };
         let Some(studio) = studio.filter(|_| self.pipeline.is_some()) else {
             return;
         };
-        if (0..dynamic.table_parts()).all(|piece| kind.looks(dynamic, piece).is_none()) {
+        let looks_of = |piece: usize| {
+            let looks = kind.looks(dynamic, piece, pipeline.ball_shadows);
+            looks.filter(|_| !elsewhere[piece])
+        };
+        if (0..dynamic.table_parts()).all(|piece| looks_of(piece).is_none()) {
             if !self.pieces.is_empty() {
                 self.forget();
             }
@@ -360,8 +399,10 @@ impl Resting {
         };
         let large = u64::from(size.0) * u64::from(size.1) / LARGE_SHARE;
         for (index, piece) in self.pieces.iter_mut().enumerate() {
-            let looks = kind.looks(dynamic, index);
+            let looks = looks_of(index);
+            piece.dark = kind == Kind::Light && kind.fade(dynamic, index) == [0.0; 3];
             piece.shadowed = looks.is_some()
+                && pipeline.ball_shadows
                 && dynamic.takes_ball_shadows(index)
                 && in_reach(&frame.balls, dynamic.drawn_box(index));
             if piece.looks == looks {
@@ -381,6 +422,7 @@ impl Resting {
             }
             // One that has only just changed before may well go on changing.
             let at_once = looks.is_some()
+                && !piece.dark
                 && piece.sprite.is_none()
                 && piece.still_frames >= QUIET
                 && pixels(area(index)) > large;
@@ -434,11 +476,12 @@ impl Resting {
         dynamic: &DynamicParts,
         size: (u32, u32),
     ) {
+        let kind = self.kind;
         let (width, height) = (size.0 as f32, size.1 as f32);
         let pieces = self.pieces.iter_mut().enumerate();
         let shown = pieces.filter_map(|(index, piece)| {
             let sprite = piece.shown_sprite()?;
-            Some((&mut piece.instance, sprite, dynamic.fade(index)))
+            Some((&mut piece.instance, sprite, kind.fade(dynamic, index)))
         });
         let sprites: Vec<GpuSprite> = (0..)
             .zip(shown)
@@ -488,6 +531,15 @@ impl Resting {
         pieces: impl Iterator<Item = usize>,
     ) {
         self.draw_instances(pass, &self.pipeline, self.instances_of(pieces));
+    }
+
+    /// The same in any order, in as few draws as it takes.
+    pub fn add_pieces(&self, pass: &mut wgpu::RenderPass<'_>, pieces: impl Iterator<Item = usize>) {
+        let mut instances: Vec<u32> = pieces.map(|piece| self.pieces[piece].instance).collect();
+        instances.sort_unstable();
+        let runs = instances.chunk_by(|a, b| a + 1 == *b);
+        let runs = runs.map(|run| run[0]..run[run.len() - 1] + 1);
+        self.draw_instances(pass, &self.pipeline, runs);
     }
 
     /// The same into the sum of the still layers.
@@ -559,12 +611,14 @@ impl Resting {
         let color = target(
             "vpw-resting-color",
             match self.kind {
-                Kind::Solid => self.format,
+                Kind::Solid | Kind::Light => self.format,
                 Kind::SeeThrough => PICTURE_FORMATS[0],
             },
         );
         let through = see_through.then(|| target("vpw-resting-through", PICTURE_FORMATS[1]));
         let depth = target("vpw-resting-depth", DEPTH_FORMAT);
+        let scratch_depth =
+            (self.kind == Kind::Light).then(|| target("vpw-resting-scratch-depth", DEPTH_FORMAT));
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vpw-resting"),
             layout: &self.layout,
@@ -598,6 +652,7 @@ impl Resting {
             color,
             through,
             depth,
+            scratch_depth,
             bind,
             transmission: transmission.clone(),
             shelves: Shelves::new(room),
@@ -605,6 +660,23 @@ impl Resting {
             blank: true,
         }
     }
+}
+
+/// A picture to go on with, or to start on.
+fn target(view: &wgpu::TextureView, blank: bool) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+    Some(wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load: if blank {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            } else {
+                wgpu::LoadOp::Load
+            },
+            store: wgpu::StoreOp::Store,
+        },
+    })
 }
 
 impl Atlas {
@@ -615,31 +687,39 @@ impl Atlas {
         dynamic: &DynamicParts,
         taken: &[(usize, Sprite)],
     ) {
-        let blank = std::mem::take(&mut self.blank);
-        let target = |view| {
-            Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: if blank {
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                    } else {
-                        wgpu::LoadOp::Load
-                    },
-                    store: wgpu::StoreOp::Store,
-                },
-            })
-        };
+        let clear_depth = std::mem::take(&mut self.blank);
+        let mut blank = clear_depth;
+        if let Some(scratch) = &self.scratch_depth {
+            // The color is a mean, the depth below is seen from the camera itself.
+            for offset in WITHIN_PIXEL {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("vpw-resting-light"),
+                    color_attachments: &[target(&self.color, blank)],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: scratch,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                blank = false;
+                for studio in &pipeline.dynamic_pictured_light {
+                    self.draw(&mut pass, (pipeline, studio), dynamic, taken, offset);
+                }
+            }
+        }
         let targets = std::iter::once(&self.color).chain(&self.through);
-        let targets: Vec<_> = targets.map(target).collect();
+        let targets: Vec<_> = targets.map(|view| target(view, blank)).collect();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("vpw-resting-photographs"),
             color_attachments: &targets,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &self.depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: if blank {
+                    load: if clear_depth {
                         wgpu::LoadOp::Clear(1.0)
                     } else {
                         wgpu::LoadOp::Load
@@ -650,20 +730,33 @@ impl Atlas {
             }),
             ..Default::default()
         });
+        self.draw(&mut pass, (pipeline, studio), dynamic, taken, Vec2::ZERO);
+    }
+
+    /// Draws pieces into their slots, seen from a fraction of a pixel aside.
+    fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        (pipeline, studio): (&TablePipeline, &wgpu::RenderPipeline),
+        dynamic: &DynamicParts,
+        taken: &[(usize, Sprite)],
+        offset: Vec2,
+    ) {
         pass.set_pipeline(studio);
         pass.set_bind_group(0, &pipeline.frame_bind_group, &[]);
+        pass.set_blend_constant(share_of(WITHIN_PIXEL.len()));
         for &(index, Sprite { area, slot }) in taken {
             // The whole screen, moved so that the piece lands on its slot.
             pass.set_viewport(
-                slot[0] as f32 - area[0] as f32,
-                slot[1] as f32 - area[1] as f32,
+                slot[0] as f32 - area[0] as f32 + offset.x,
+                slot[1] as f32 - area[1] as f32 + offset.y,
                 self.size.0 as f32,
                 self.size.1 as f32,
                 0.0,
                 1.0,
             );
             pass.set_scissor_rect(slot[0], slot[1], area[2], area[3]);
-            dynamic.draw_layers(&mut pass, std::iter::once(index));
+            dynamic.draw_layers(pass, std::iter::once(index));
         }
     }
 }

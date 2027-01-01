@@ -1228,6 +1228,7 @@ impl TableRenderer {
             return;
         }
         self.graphics = options;
+        self.pipeline.ball_shadows = options.shadows;
         self.reflection_cache.invalidate();
         self.invalidate_flat();
     }
@@ -1616,7 +1617,6 @@ impl TableRenderer {
             },
             projection,
         );
-        self.pipeline.ball_shadows = options.shadows;
         let frames = self.pipeline.set_frame(
             &self.gpu.queue,
             projection,

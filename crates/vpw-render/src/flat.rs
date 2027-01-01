@@ -151,6 +151,7 @@ pub struct Flat {
     sum_pipeline: wgpu::RenderPipeline,
     resting: Resting,
     resting_glass: Resting,
+    resting_light: Resting,
     still_layers: still_layers::StillLayers,
     blit_pipeline: wgpu::RenderPipeline,
     diff_pipeline: wgpu::RenderPipeline,
@@ -188,6 +189,19 @@ fn cameras(vp: Mat4, (width, height): (u32, u32), samples: u32) -> Vec<Mat4> {
         .map(|&offset| Mat4::from_translation((offset * pixel).extend(0.0)) * vp)
         .collect()
 }
+
+/// Each photograph counts for the share in the blend constant.
+pub(crate) const SHARE: wgpu::BlendState = {
+    let part = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Constant,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    };
+    wgpu::BlendState {
+        color: part,
+        alpha: part,
+    }
+};
 
 /// What one of so many photographs counts for.
 fn share_of(photographs: usize) -> wgpu::Color {
@@ -356,16 +370,6 @@ impl Flat {
         let layer_pipeline = layers("vpw-flat-layer", Some(layer_depth), samples);
         let sum_pipeline = layers("vpw-flat-sum", None, 1);
 
-        // Each photograph counts for the share in the blend constant.
-        let part = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::Constant,
-            dst_factor: wgpu::BlendFactor::One,
-            operation: wgpu::BlendOperation::Add,
-        };
-        let share = wgpu::BlendState {
-            color: part,
-            alpha: part,
-        };
         let bake = |name: &str, [vertex, fragment]: [&str; 2], buffers: &[_], format| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(name),
@@ -381,7 +385,7 @@ impl Flat {
                     entry_point: Some(fragment),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: Some(share),
+                        blend: Some(SHARE),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                     compilation_options: Default::default(),
@@ -488,6 +492,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             sum_pipeline,
             resting: Resting::new(device, format, samples, Kind::Solid),
             resting_glass: Resting::new(device, format, samples, Kind::SeeThrough),
+            resting_light: Resting::new(device, format, samples, Kind::Light),
             blit_pipeline,
             diff_pipeline,
             light_pipeline,
@@ -510,13 +515,14 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         self.studio = None;
         self.resting.forget();
         self.resting_glass.forget();
+        self.resting_light.forget();
         self.still_layers.forget();
     }
 
     /// How many layers of baked light the last frame showed from pictures.
     pub(crate) fn pictured_light(&self) -> usize {
         let pictured = self.baked.iter().flat_map(|b| &b.pictured_light);
-        pictured.filter(|&&pictured| pictured).count()
+        pictured.filter(|&&pictured| pictured).count() + self.resting_light.pictured()
     }
 
     /// How many still pieces are pictures, and whether steady lamps are summed.
@@ -549,7 +555,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
     const SMALLEST_SHARE: f32 = 0.1;
 
     /// How many times the picture's own pixels the lamps may take together.
-    const LARGEST_ATLAS: u64 = 6;
+    const LARGEST_ATLAS: u64 = 10;
 
     /// The pixels these boxes can cover. What reaches behind the eye or out of
     /// the picture is cut off first: the front of a cabinet does both.
@@ -674,6 +680,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
         format: wgpu::TextureFormat,
         geometry: impl Iterator<Item = (Vec3, Vec3)>,
         dynamic: Option<&DynamicParts>,
+        ball_shadows: bool,
     ) {
         let (w, h) = post.scene_size();
         let halos = (0..lights.len()).filter_map(|i| Some(lights.footprint(i)?.bounds));
@@ -715,7 +722,9 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
                 size,
             });
         }
-        let groups = dynamic.map(baked_light::LightGroup::of).unwrap_or_default();
+        let groups = dynamic
+            .map(|dynamic| baked_light::LightGroup::of(dynamic, ball_shadows))
+            .unwrap_or_default();
         for (index, group) in groups.iter().enumerate() {
             let boxes = group.boxes(dynamic.expect("where the groups are from"));
             let [x, y, width, height] = Self::occupied_pixels(vp, boxes, (w, h));
@@ -1093,6 +1102,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
                 self.studio = Some(studio);
             }
         }
+        let ball_shadows = pipeline.ball_shadows;
         let studio = self.studio.take();
         let (post, pipeline) = match &studio {
             Some(studio) => (&studio.post, &studio.pipeline),
@@ -1120,6 +1130,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
                 format,
                 geometry,
                 dynamic.as_deref(),
+                ball_shadows,
             );
             let baked = self.baked.as_ref().expect("plan just built it");
 
@@ -1473,7 +1484,11 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             &mut instances,
         );
         if let Some(dynamic) = dynamic {
-            for resting in [&mut self.resting, &mut self.resting_glass] {
+            for resting in [
+                &mut self.resting,
+                &mut self.resting_glass,
+                &mut self.resting_light,
+            ] {
                 resting.update(
                     device,
                     queue,
@@ -1483,6 +1498,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
                     camera_vp,
                     baked.size,
                     post.transmission_view(),
+                    &baked.pictured_light,
                 );
             }
             let live = scene.batches.iter().filter(|b| head && is_live(b));
@@ -1497,6 +1513,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
                 flashers,
                 solid: &self.resting,
                 glass: &self.resting_glass,
+                light: &self.resting_light,
                 photograph: &baked.live_bind,
                 transmission: post.transmission_view(),
                 camera: camera_vp,
@@ -1597,7 +1614,10 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
                     near && !baked.pictured_light[piece]
                 },
                 |flasher| still.is_none_or(|still| still.flasher_reaches(flasher, area)),
-                Some(&self.resting_glass),
+                Some(crate::pass::Pictures {
+                    glass: &self.resting_glass,
+                    light: &self.resting_light,
+                }),
             );
         }
         pass.set_scissor_rect(0, 0, baked.size.0, baked.size.1);

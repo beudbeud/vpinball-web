@@ -29,6 +29,7 @@ enum Source {
     MovingDepth,
     Pictured,
     Additive,
+    PicturedLight,
     Light,
     Flasher,
 }
@@ -37,6 +38,13 @@ struct Layer {
     source: Source,
     index: usize,
     depth: f32,
+}
+
+/// The pictures that stand in for pieces that keep still.
+#[derive(Clone, Copy)]
+pub(crate) struct Pictures<'a> {
+    pub glass: &'a crate::flat::Resting,
+    pub light: &'a crate::flat::Resting,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -50,7 +58,7 @@ pub(crate) fn draw_layers(
     filter: impl Fn(&Batch) -> bool,
     part_visible: impl Fn(usize) -> bool,
     flasher_visible: impl Fn(usize) -> bool,
-    pictures: Option<&crate::flat::Resting>,
+    pictures: Option<Pictures<'_>>,
 ) {
     let mut layers = Vec::new();
     for (index, batch) in scene.batches.iter().enumerate() {
@@ -68,8 +76,11 @@ pub(crate) fn draw_layers(
                 continue;
             }
             let source = if additive {
-                Source::Additive
-            } else if pictures.is_some_and(|pictures| pictures.covers(index)) {
+                match pictures {
+                    Some(pictures) if pictures.light.covers(index) => Source::PicturedLight,
+                    _ => Source::Additive,
+                }
+            } else if pictures.is_some_and(|pictures| pictures.glass.covers(index)) {
                 Source::Pictured
             } else if depth_mask {
                 Source::MovingDepth
@@ -138,7 +149,12 @@ pub(crate) fn draw_layers(
             }
             Source::Pictured => pictures
                 .expect("queued pictures")
+                .glass
                 .draw_pieces(pass, indices),
+            Source::PicturedLight => pictures
+                .expect("queued pictures")
+                .light
+                .add_pieces(pass, indices),
             Source::Light => lights.expect("queued lights").draw_segments(
                 pass,
                 &pipeline.frame_bind_group,
@@ -181,15 +197,18 @@ pub(crate) fn merge_layers(
     pipeline: &TablePipeline,
     parts: &DynamicParts,
     flashers: Option<&Flashers>,
-    pictures: &crate::flat::Resting,
+    pictures: Pictures<'_>,
     part_visible: impl Fn(usize) -> bool,
     flasher_visible: impl Fn(usize) -> bool,
 ) {
     let pieces = parts.layer_depths();
     let mut layers: Vec<Layer> = pieces
         .filter(|&(index, ..)| part_visible(index))
-        .map(|(index, depth, ..)| Layer {
-            source: Source::Pictured,
+        .map(|(index, depth, additive, _)| Layer {
+            source: match additive {
+                true => Source::PicturedLight,
+                false => Source::Pictured,
+            },
             index,
             depth,
         })
@@ -200,16 +219,18 @@ pub(crate) fn merge_layers(
     sort(&mut layers);
     for run in layers.chunk_by(|a, b| a.source == b.source) {
         let indices = run.iter().map(|layer| layer.index);
-        if run[0].source == Source::Pictured {
-            pictures.merge_pieces(pass, indices);
-            continue;
-        }
-        for index in indices {
-            flashers.expect("queued flashers").merge_layer(
-                pass,
-                &pipeline.light_frame_bind_group,
-                index,
-            );
+        match run[0].source {
+            Source::Pictured => pictures.glass.merge_pieces(pass, indices),
+            Source::PicturedLight => pictures.light.merge_pieces(pass, indices),
+            _ => {
+                for index in indices {
+                    flashers.expect("queued flashers").merge_layer(
+                        pass,
+                        &pipeline.light_frame_bind_group,
+                        index,
+                    );
+                }
+            }
         }
     }
 }

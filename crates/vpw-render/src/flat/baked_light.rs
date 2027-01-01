@@ -25,9 +25,9 @@ pub(super) struct LightGroup {
 impl LightGroup {
     /// The layers that can be photographed as they are now, by their lamp and
     /// by the color a table may have given some of them.
-    pub fn of(dynamic: &DynamicParts) -> Vec<Self> {
+    pub fn of(dynamic: &DynamicParts, ball_shadows: bool) -> Vec<Self> {
         let mut groups: Vec<(Alike<'_>, Self)> = Vec::new();
-        for (piece, lamp) in dynamic.layers_on_still_ground() {
+        for (piece, lamp) in dynamic.layers_on_still_ground(ball_shadows) {
             let (place, image) = dynamic.layer_looks(piece);
             let member = Member {
                 piece,

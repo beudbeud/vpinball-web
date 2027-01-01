@@ -14,8 +14,8 @@ struct RestingIn {
     // Left, top, right and bottom in clip space.
     @location(0) rect   : vec4<f32>,
     @location(1) offset : vec2<i32>,
-    // How much of a see-through piece there is.
-    @location(2) fade   : f32,
+    // How much of a see-through piece or of a light there is.
+    @location(2) fade   : vec3<f32>,
 };
 
 struct RestingOut {
@@ -23,7 +23,7 @@ struct RestingOut {
     @location(0) @interpolate(flat) offset : vec2<i32>,
     // Where on the screen.
     @location(1) uv : vec2<f32>,
-    @location(2) @interpolate(flat) fade : f32,
+    @location(2) @interpolate(flat) fade : vec3<f32>,
 };
 
 struct Pixel {
@@ -72,8 +72,8 @@ fn fs_merge(in : RestingOut) -> Merged {
     if (out.depth >= 1.0) {
         discard;
     }
-    out.color = textureLoad(color, at, 0) * in.fade;
-    out.through = vec4<f32>(textureLoad(through, at, 0).rgb * in.fade, out.color.a);
+    out.color = textureLoad(color, at, 0) * in.fade.x;
+    out.through = vec4<f32>(textureLoad(through, at, 0).rgb * in.fade.x, out.color.a);
     out.kept = vec4<f32>(0.0, 0.0, 0.0, out.color.a);
     return out;
 }
@@ -88,7 +88,33 @@ fn fs_see_through(in : RestingOut) -> Pixel {
         discard;
     }
     let light = textureSampleLevel(transmitted, transmitted_samp, in.uv, 0.0).rgb;
-    out.color = in.fade * (textureLoad(color, at, 0)
+    out.color = in.fade.x * (textureLoad(color, at, 0)
         + vec4<f32>(textureLoad(through, at, 0).rgb * light, 0.0));
+    return out;
+}
+
+// Added to what it lies on.
+@fragment
+fn fs_light(in : RestingOut) -> Pixel {
+    let at = vec2<i32>(in.clip.xy) + in.offset;
+    var out : Pixel;
+    out.depth = textureLoad(depth, at, 0);
+    if (out.depth >= 1.0) {
+        discard;
+    }
+    out.color = vec4<f32>(textureLoad(color, at, 0).rgb * in.fade, 1.0);
+    return out;
+}
+
+// The same into the sum of the still layers, where it covers nothing.
+@fragment
+fn fs_merge_light(in : RestingOut) -> Merged {
+    let at = vec2<i32>(in.clip.xy) + in.offset;
+    var out : Merged;
+    out.depth = textureLoad(depth, at, 0);
+    if (out.depth >= 1.0) {
+        discard;
+    }
+    out.color = vec4<f32>(textureLoad(color, at, 0).rgb * in.fade, 0.0);
     return out;
 }

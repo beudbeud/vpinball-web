@@ -35,6 +35,13 @@ fn fs_unshadowed_layer(in : LayerOut) -> @location(0) vec4<f32> {
     return layer_light(in);
 }
 
+// A whole layer in white, for its picture. See `flat/resting.rs`.
+@fragment
+fn fs_pictured_layer(in : LayerOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(tex, samp, in.uv);
+    return vec4<f32>(texel.rgb * texel.a, 1.0);
+}
+
 fn layer_light(in : LayerOut) -> vec4<f32> {
     if (any(frame.clip != vec4<f32>(0.0))) {
         if (dot(in.world, frame.clip.xyz) + frame.clip.w < 0.0) {

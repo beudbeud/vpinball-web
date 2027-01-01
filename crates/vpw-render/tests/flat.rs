@@ -918,6 +918,129 @@ fn baked_light_looks_the_same_from_a_picture() {
     }
 }
 
+/// Light is pictured too where balls could throw shadows through it and do not,
+/// and where it only touches a piece that can move.
+#[test]
+fn light_without_ball_shadows_is_pictured() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut scene = floor_with_lamp();
+    let mut shadowed = light_layer("a", Vec3::new(-250.0, 0.0, 2.0));
+    shadowed.mesh.name = "under the balls".into();
+    scene.effects.surfaces.insert(
+        shadowed.mesh.name.clone(),
+        vpw_table::geometry::ProbeSurface {
+            shadow_light: [-250.0, 0.0, 200.0, 10.0],
+            ..Default::default()
+        },
+    );
+    let piece = toy(Vec3::new(250.0, 0.0, 2.0));
+    let corner = piece.mesh.vertices[0];
+    let mut touching = light_layer("b", Vec3::new(250.0, 0.0, 2.0));
+    let mut on_piece = touching.clone();
+    touching
+        .mesh
+        .vertices
+        .extend([touching.mesh.vertices[0]; 20]);
+    touching.mesh.vertices.push(corner);
+    on_piece.mesh.vertices.fill(corner);
+    let camera = top_down();
+    let uploaded = gpu.upload(&scene);
+    gpu.upload_lights(&scene);
+    gpu.upload_dynamic(&scene, &[shadowed, touching, on_piece, piece]);
+    for (ball_shadows, pictured) in [(true, 1), (false, 2)] {
+        gpu.pipeline.ball_shadows = ball_shadows;
+        gpu.flat_on(&uploaded, &camera);
+        gpu.render(&uploaded, &camera);
+        assert_eq!(gpu.flat_pictured_light(), pictured);
+    }
+    gpu.pipeline.ball_shadows = true;
+    gpu.flat_off();
+    gpu.dynamic = None;
+}
+
+/// Light on a piece that could move comes from a picture of its own while both
+/// keep still, behind what is in front of it, at any level and color.
+#[test]
+fn light_on_a_still_piece_looks_the_same_from_a_picture() {
+    let _others = gpu();
+    let gpu = pollster::block_on(Offscreen::with_samples(W, H, Some(1)));
+    let Ok(mut gpu) = gpu else { return };
+    let scene = floor_with_lamp();
+    let camera = top_down();
+    let uploaded = gpu.upload(&scene);
+    gpu.upload_lights(&scene);
+    let at = Vec3::new(-100.0, 0.0, 60.0);
+    // One layer is a copy of the piece, the other wider than what hides it.
+    let mut on_piece = toy(at);
+    on_piece.mesh.additive = light_layer("a", at).mesh.additive;
+    let mut behind = light_layer("b", at);
+    let corner = toy(at).mesh.vertices[0];
+    behind.mesh.vertices.extend([corner; 4]);
+    gpu.upload_dynamic(&scene, &[toy(at), on_piece, behind, toy(at)]);
+    gpu.set_bloom(0.0);
+    let below = |at: Vec3| at - Vec3::new(0.0, 0.0, 50.0);
+    let hiding = Vec3::new(-60.0, 40.0, 200.0);
+    let moments = [
+        (at, hiding, [1.0, 1.0], [0.3, 0.2, 0.1]),
+        (at, hiding, [0.4, 0.9], [0.3, 0.2, 0.1]),
+        (at, hiding, [0.0, 1.0], [0.3, 0.2, 0.1]),
+        (at, hiding, [1.0, 0.5], [0.1, 0.4, 0.9]),
+        (
+            at,
+            Vec3::new(-140.0, -40.0, 200.0),
+            [1.0, 1.0],
+            [0.3, 0.2, 0.1],
+        ),
+        (
+            Vec3::new(120.0, 60.0, 60.0),
+            hiding,
+            [1.0, 1.0],
+            [0.3, 0.2, 0.1],
+        ),
+    ];
+    let mut frames = |pictured: bool| {
+        moments.map(|(at, hiding, levels, color)| {
+            let dynamic = gpu.dynamic.as_mut().expect("uploaded above");
+            for (part, to) in [(0, at), (1, at), (2, below(at)), (3, hiding)] {
+                dynamic.set_part_transform(part, toy_place(to));
+            }
+            dynamic.set_part_tint(1, color);
+            for (part, level) in [(1, levels[0]), (2, levels[1])] {
+                dynamic.set_layer_level(part, level);
+            }
+            // Starting over, nothing has kept still yet.
+            gpu.flat_on(&uploaded, &camera);
+            for _ in 0..if pictured { 60 } else { 0 } {
+                gpu.render(&uploaded, &camera);
+            }
+            let picture = gpu.render(&uploaded, &camera);
+            let lit = levels.iter().filter(|&&level| level > 0.0).count();
+            let expected = if pictured { lit } else { 0 };
+            assert_eq!(gpu.flat_pictured_light(), expected);
+            picture
+        })
+    };
+    let live = frames(false);
+    let pictured = frames(true);
+    gpu.flat_off();
+    gpu.dynamic = None;
+    assert!(mean_diff(&live[0], &live[2]) > 0.05, "the light is in shot");
+    for (moment, (live, pictured)) in live.iter().zip(&pictured).enumerate() {
+        // The picture has smooth edges, and is the same everywhere else.
+        let differs = |x: u32, y: u32| {
+            let at = ((y * W + x) * 4) as usize;
+            worst_diff(&live[at..at + 4], &pictured[at..at + 4]) > 2
+        };
+        let inside = (1..H - 2).flat_map(|y| (1..W - 2).map(move |x| (x, y)));
+        let whole_blocks = inside
+            .filter(|&(x, y)| (0..16).all(|i| differs(x + i % 4 - 1, y + i / 4 - 1)))
+            .count();
+        assert_eq!(whole_blocks, 0, "moment {moment}: more than edges differ");
+        let off = mean_diff(live, pictured);
+        assert!(off < 0.1, "moment {moment}: {off} off on average");
+    }
+}
+
 /// Every lamp has its own place in the atlas.
 #[test]
 fn two_lamps_switch_on_their_own() {

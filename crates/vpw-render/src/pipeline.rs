@@ -12,6 +12,15 @@ use wgpu::util::DeviceExt;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// Light lies exactly on the surface it lights. Where either comes from a
+/// picture, the two can differ in the last bits of their depth, and a dot of the
+/// surface stays dark. A fraction of a table unit is enough.
+const ABOVE_SURFACE: wgpu::DepthBiasState = wgpu::DepthBiasState {
+    constant: -32,
+    slope_scale: 0.0,
+    clamp: 0.0,
+};
+
 pub struct TablePipeline {
     pub(crate) timer: Option<crate::timing::Timer>,
     pub(crate) clear_reflection: wgpu::RenderPipeline,
@@ -43,6 +52,9 @@ pub struct TablePipeline {
     pub dynamic_additive: wgpu::RenderPipeline,
     /// The same where balls throw no shadows.
     pub dynamic_additive_unshadowed: wgpu::RenderPipeline,
+    /// The same into the pictures of layers: first the depth of what is nearest,
+    /// then its share of the color. See `flat/resting.rs`.
+    pub(crate) dynamic_pictured_light: [wgpu::RenderPipeline; 2],
     /// Whether balls throw shadows on the light of lamps.
     pub ball_shadows: bool,
     pub frame_layout: wgpu::BindGroupLayout,
@@ -411,7 +423,10 @@ impl TablePipeline {
                     depth_write_enabled: Some(depth_write),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
-                    bias: Default::default(),
+                    bias: match vertex_stage {
+                        "vs_layer" => ABOVE_SURFACE,
+                        _ => Default::default(),
+                    },
                 }),
                 multisample: wgpu::MultisampleState {
                     count: samples,
@@ -674,6 +689,25 @@ impl TablePipeline {
                 "vpw-dynamic-additive-unshadowed",
                 "fs_unshadowed_layer",
             ),
+            dynamic_pictured_light: [
+                (wgpu::ColorWrites::empty(), true),
+                (wgpu::ColorWrites::ALL, false),
+            ]
+            .map(|(write_mask, depth_write)| {
+                make_into(
+                    "vpw-dynamic-pictured-light",
+                    &dynamic_shader,
+                    ("vs_layer", "fs_pictured_layer"),
+                    &dynamic_layout,
+                    &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(crate::flat::SHARE),
+                        write_mask,
+                    })],
+                    depth_write,
+                    None,
+                )
+            }),
             ball_shadows: true,
             backdrop,
             sprite,

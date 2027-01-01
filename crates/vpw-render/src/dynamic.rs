@@ -427,7 +427,7 @@ impl DynamicParts {
                     color: a.color,
                     alpha: a.alpha,
                     written: a.alpha,
-                    on_still_ground: scene.effects.surface(&part.mesh).shadow_light[3] <= 0.0,
+                    on_still_ground: true,
                 });
             }
             let surface = scene.effects.surface(&part.mesh);
@@ -594,6 +594,19 @@ impl DynamicParts {
         (glass && drawn).then_some((part.written, part.surface))
     }
 
+    /// The same for a layer of light, whatever its level. One a ball throws its
+    /// shadow through has no looks of its own.
+    pub(crate) fn light_looks(
+        &self,
+        index: usize,
+        ball_shadows: bool,
+    ) -> Option<crate::flat::Looks> {
+        let part = &self.parts[index];
+        let drawn = part.visible && part.layer.is_some() && part.index_count != 0;
+        let alone = !(ball_shadows && part.takes_ball_shadows);
+        (drawn && alone).then_some((part.written, part.surface))
+    }
+
     /// How much of its picture a piece shows.
     pub(crate) fn fade(&self, index: usize) -> f32 {
         self.parts[index].fade().unwrap_or(1.0)
@@ -604,7 +617,10 @@ impl DynamicParts {
     pub(crate) fn layer_drawn(&self, index: usize) -> Option<crate::flat::Looks> {
         let part = &self.parts[index];
         let shows = part.layer.as_ref().is_none_or(LightLayer::contributes);
-        (part.visible && part.index_count != 0 && shows).then(|| part.looks())
+        let level = part.layer.as_ref().map_or(0, |l| l.written.to_bits());
+        let (place, surface) = part.looks();
+        let drawn = part.visible && part.index_count != 0 && shows;
+        drawn.then_some((place, surface ^ u64::from(level)))
     }
 
     /// Whether a ball between this piece and its lamp shows on it.
@@ -613,13 +629,21 @@ impl DynamicParts {
     }
 
     /// The layers of light that are drawn on what never moves, with the lamp
-    /// each belongs to.
-    pub(crate) fn layers_on_still_ground(&self) -> impl Iterator<Item = (usize, Option<&str>)> {
-        self.parts.iter().enumerate().filter_map(|(index, part)| {
-            let layer = part.layer.as_ref()?;
-            (layer.on_still_ground && part.visible && part.index_count != 0)
-                .then_some((index, layer.name.as_deref()))
-        })
+    /// each belongs to. One a ball throws its shadow through changes with the
+    /// ball.
+    pub(crate) fn layers_on_still_ground(
+        &self,
+        ball_shadows: bool,
+    ) -> impl Iterator<Item = (usize, Option<&str>)> {
+        self.parts
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, part)| {
+                let layer = part.layer.as_ref()?;
+                let still = layer.on_still_ground && !(ball_shadows && part.takes_ball_shadows);
+                (still && part.visible && part.index_count != 0)
+                    .then_some((index, layer.name.as_deref()))
+            })
     }
 
     /// What a picture of a layer depends on, besides its level.
@@ -1048,9 +1072,11 @@ impl DynamicParts {
 /// Marks the layers of light that lie on the table itself.
 ///
 /// A baked layer is a copy of the surface it lights, so one that shares its
-/// corners with a piece that can move belongs to that piece.
+/// corners with a piece that can move belongs to that piece. A few in common
+/// only mean that the two touch.
 fn find_still_ground(animated: &[AnimatedPart], parts: &mut [Part]) {
     const LOOKED_AT: usize = 64;
+    const TOUCHING: usize = 10;
     let corner = |mesh: &Mesh, vertex: &vpw_table::geometry::Vertex| {
         let at = mesh
             .transform
@@ -1067,11 +1093,12 @@ fn find_still_ground(animated: &[AnimatedPart], parts: &mut [Part]) {
         if let Some(layer) = &mut part.layer {
             let vertices = &piece.mesh.vertices;
             let step = (vertices.len() / LOOKED_AT).max(1);
-            // One a ball throws its shadow through changes with the ball.
-            layer.on_still_ground &= !vertices
-                .iter()
-                .step_by(step)
-                .any(|v| moving.contains(&corner(&piece.mesh, v)));
+            let looked_at = vertices.iter().step_by(step);
+            let shared = looked_at
+                .clone()
+                .filter(|v| moving.contains(&corner(&piece.mesh, v)))
+                .count();
+            layer.on_still_ground = shared * TOUCHING <= looked_at.len();
         }
     }
 }

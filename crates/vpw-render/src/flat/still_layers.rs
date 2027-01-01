@@ -139,6 +139,7 @@ pub(super) struct Table<'a> {
     pub flashers: Option<&'a Flashers>,
     pub solid: &'a Resting,
     pub glass: &'a Resting,
+    pub light: &'a Resting,
     /// The photograph the table stands on.
     pub photograph: &'a wgpu::BindGroup,
     pub transmission: &'a wgpu::TextureView,
@@ -265,7 +266,10 @@ impl StillLayers {
         if self.pipelines.is_none() {
             return;
         }
-        let generation = table.solid.generation() + table.glass.generation();
+        let generation = [table.solid, table.glass, table.light]
+            .iter()
+            .map(|pictures| pictures.generation())
+            .sum();
         let same_place = self.sum.as_ref().is_none_or(|sum| sum.size == table.size);
         if generation != self.generation || !same_place {
             self.forget();
@@ -303,8 +307,8 @@ impl StillLayers {
                         .layer_drawn(index)
                         .filter(|_| !pictured_light[index]),
                     sort: Sort::Covering,
-                    mergeable: table.glass.covers(index),
-                    shadowed: table.glass.is_shadowed(index),
+                    mergeable: table.glass.covers(index) || table.light.covers(index),
+                    shadowed: table.glass.is_shadowed(index) || table.light.is_shadowed(index),
                 }
             };
             layer.observe(observed, || on_screen(dynamic.drawn_box(index)));
@@ -442,7 +446,10 @@ impl StillLayers {
                 table.pipeline,
                 table.dynamic,
                 table.flashers,
-                table.glass,
+                crate::pass::Pictures {
+                    glass: table.glass,
+                    light: table.light,
+                },
                 |piece| self.layers[piece].is_translucent() && inside(piece),
                 |flasher| inside(self.pieces + flasher),
             );

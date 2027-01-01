@@ -12,6 +12,7 @@ mod gallery;
 mod graphics;
 mod home;
 mod hud;
+mod launch;
 pub use hud::{BACKGLASS_IMAGE, fit_score, matte_score};
 mod library;
 mod model;
@@ -38,6 +39,8 @@ pub enum Screen {
     Settings,
     About,
     PauseAudio,
+    /// The settings, opened from a paused game.
+    PauseSettings,
     Graphics {
         paused: bool,
     },
@@ -104,7 +107,7 @@ impl Interface {
             Content => "Content",
             Review => "Review import",
             Export => "Export as Bundle",
-            Settings => "Settings",
+            Settings | PauseSettings => "Settings",
             About => "About",
             PauseAudio => "Audio",
             Graphics { .. } => "Graphics",
@@ -126,7 +129,7 @@ impl Interface {
             Home => home::empty(&mut page, m),
             Content | Review => library::draw(&mut page, m, self.index),
             Export => export::draw(&mut page, &self.export, self.index),
-            Settings => settings::draw(&mut page, self),
+            Settings | PauseSettings => settings::draw(&mut page, self),
             About => about::draw(&mut page),
             Graphics { paused } => graphics::draw(&mut page, m, self.index, paused),
             PauseAudio => audio::paused(&mut page, self),
@@ -173,11 +176,12 @@ impl Interface {
         match kind {
             "home" => self.show(Home),
             "content" => self.show(Content),
+            "settings" if self.screen == Pause => self.show(PauseSettings),
             "settings" => self.show(Settings),
             "about" if self.screen == Settings => self.show(About),
             "audio" if self.screen == Pause => self.show(PauseAudio),
             "graphics" if arg.is_empty() => self.show(Graphics {
-                paused: self.screen == Pause,
+                paused: matches!(self.screen, Pause | PauseSettings),
             }),
             "graphics" if matches!(self.screen, Graphics { .. }) => {
                 crate::graphics::Graphics::change(&mut self.model.settings, arg);
@@ -208,6 +212,10 @@ impl Interface {
                     self.show(Pause);
                     self.focus("audio");
                 }
+                PauseSettings => {
+                    self.show(Pause);
+                    self.focus("settings");
+                }
                 Graphics { paused } => {
                     self.show(if paused { Pause } else { Settings });
                     self.focus("graphics");
@@ -233,6 +241,10 @@ impl Interface {
             "bind" => self.capture = Some(arg.into()),
             "set" => {
                 settings::change(&mut self.model.settings, arg, amount);
+                return json!(["settings", self.model.settings]);
+            }
+            "option" if matches!(self.screen, Settings | PauseSettings) => {
+                launch::change(&mut self.model.settings, arg);
                 return json!(["settings", self.model.settings]);
             }
             "export" if self.screen == Content => {

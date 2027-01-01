@@ -1,5 +1,5 @@
 //! Settings and binding rules shared by desktop, touch and controller navigation.
-use super::{Interface, audio, page::Page};
+use super::{Interface, Screen, audio, launch, page::Page};
 use crate::{GlyphAtlas, Icon, Rect, theme::*, widgets};
 use serde_json::{Value, json};
 use vpw_math::Vec2;
@@ -26,11 +26,12 @@ const VIDEO: [(&str, &str, &[&str]); 4] = [
         &["top", "bottom", "hidden"],
     ),
 ];
-pub const TABS: [(&str, &str); 4] = [
+pub const TABS: [(&str, &str); 5] = [
     ("keys", "Keys"),
     ("pad", "Gamepad"),
     ("view", "View"),
     ("sound", "Sound"),
+    ("launch", "Startup"),
 ];
 
 pub fn bind(settings: &mut Value, group: &str, key: &str, value: Value) {
@@ -62,7 +63,13 @@ pub fn change(settings: &mut Value, id: &str, value: Option<f64>) {
             .iter()
             .position(|v| settings[id] == *v)
             .map_or(0, |i| (i + 1) % values.len());
-        settings[id] = json!(values[next]);
+        // A bare playfield is for a screen inside a cabinet.
+        let cabinet_is_next = settings[id] == "overhead" && launch::available(settings);
+        settings[id] = json!(if cabinet_is_next {
+            "cabinet"
+        } else {
+            values[next]
+        });
     }
     if let Some(level) = value.and_then(|level| audio::level(id, level)) {
         settings[id] = json!(level);
@@ -71,10 +78,13 @@ pub fn change(settings: &mut Value, id: &str, value: Option<f64>) {
 
 /// Share one type size across the row. Longer labels can borrow space from
 /// shorter ones before the controls need to wrap onto a second row.
-fn navigation(p: &mut Page, column: Rect, tab: &str) -> f32 {
+fn navigation(p: &mut Page, column: Rect, tab: &str, with_launch: bool) -> f32 {
     const GAP: f32 = 6.;
-    let [keys, gamepad, view, sound] = TABS;
-    let items = [keys, gamepad, view, sound, ("graphics", "Graphics")];
+    let [keys, gamepad, view, sound, launch] = TABS;
+    let mut items = vec![keys, gamepad, view, sound, ("graphics", "Graphics")];
+    if with_launch {
+        items.push(launch);
+    }
     let per_row = if column.size.x < 328. && p.frame.size.y >= 360. {
         3
     } else {
@@ -108,6 +118,7 @@ fn navigation(p: &mut Page, column: Rect, tab: &str) -> f32 {
                 "pad" => Icon::Gamepad,
                 "view" => Icon::Camera,
                 "sound" => Icon::Speaker,
+                "launch" => Icon::Play,
                 _ => Icon::Display,
             };
             let state = p.button_state(&action, id == tab);
@@ -143,16 +154,24 @@ fn navigation(p: &mut Page, column: Rect, tab: &str) -> f32 {
 
 pub fn draw(p: &mut Page, ui: &Interface) {
     let (m, tab, capture, page) = (&ui.model, ui.tab.as_str(), ui.capture.as_deref(), ui.index);
-    p.header_action("content", "Content", "Back to the menu");
+    let paused = ui.screen == Screen::PauseSettings;
+    if paused {
+        p.header();
+        let back = p.nodes.iter_mut().find(|node| node.id == "back");
+        back.unwrap().label = "Back to pause".into();
+    } else {
+        p.header_action("content", "Content", "Back to the menu");
+    }
     let b = p.column();
     let x = b.origin.x;
     let w = b.size.x;
-    let start = navigation(p, b, tab);
+    let start = navigation(p, b, tab, launch::available(&m.settings));
     p.start_body();
     let bottom = b.size.y - 28.;
     let count = match tab {
         "view" => VIDEO.len(),
         "sound" => audio::CHANNELS.len(),
+        "launch" => launch::OPTIONS.len(),
         _ => CONTROLS.len() + 1,
     };
     // Fit another row when possible without shrinking controls below 44 px
@@ -180,7 +199,7 @@ pub fn draw(p: &mut Page, ui: &Interface) {
             audio::control(p, ui, index, row);
             continue;
         }
-        if tab != "view" && index == CONTROLS.len() {
+        if matches!(tab, "keys" | "pad") && index == CONTROLS.len() {
             p.button(&format!("set:{tab}"), "Restore defaults", row, false);
             continue;
         }
@@ -188,6 +207,9 @@ pub fn draw(p: &mut Page, ui: &Interface) {
             let (id, title, _) = VIDEO[index];
             let text = m.settings[id].as_str().unwrap_or_default().to_uppercase();
             (format!("set:{id}"), title, text)
+        } else if tab == "launch" {
+            let (id, label) = launch::OPTIONS[index];
+            (format!("option:{id}"), label, launch::text(m, id))
         } else {
             let (id, label, _, _) = CONTROLS[index];
             let v = &m.settings[tab][id];
@@ -203,7 +225,9 @@ pub fn draw(p: &mut Page, ui: &Interface) {
             };
             (format!("bind:{id}"), label, text)
         };
-        p.setting_row(&key, row, false);
+        let option = key.strip_prefix("option:");
+        let disabled = option.is_some_and(|id| !launch::can_change(id));
+        p.setting_row(&key, row, disabled);
         p.frame.line(
             label,
             Rect::new(x + 14., y, w * 0.55 - 14., row.size.y),
@@ -212,7 +236,8 @@ pub fn draw(p: &mut Page, ui: &Interface) {
         );
         let checked = key
             .strip_prefix("set:")
-            .and_then(|k| m.settings[k].as_bool());
+            .and_then(|k| m.settings[k].as_bool())
+            .or_else(|| launch::switch(m, option?));
         if let Some(on) = checked {
             p.switch(&key, Vec2::new(x + w - 44., y + row.size.y * 0.5), on);
         } else {
@@ -223,15 +248,21 @@ pub fn draw(p: &mut Page, ui: &Interface) {
                 ICE,
             );
         }
-        p.node(&key, &format!("{label} {value}"), "button", row)
-            .checked = checked;
+        let node = p.node(&key, &format!("{label} {value}"), "button", row);
+        node.checked = checked;
+        node.disabled = disabled;
     }
     p.controls.rows.push(p.frame.quads.len());
     if tab == "sound" && bottom - (start + step * rows as f32) >= 32. {
         audio::hint(p, start + step * rows as f32);
     }
     p.capture = capture.is_some();
-    p.button("about", "About", Rect::new(x, bottom, 88., 42.), false);
+    if tab == "launch" {
+        let hint = Rect::new(x, bottom, w * 0.5 - 100., 42.);
+        p.text("Used from the next start", hint, MUTED);
+    } else if !paused {
+        p.button("about", "About", Rect::new(x, bottom, 88., 42.), false);
+    }
     // On narrow screens reserve the left edge for About instead of centering the pager.
     let inset = if w < 380. { 96. } else { 0. };
     p.pager(Rect::new(x + inset, bottom, w - inset, 42.));

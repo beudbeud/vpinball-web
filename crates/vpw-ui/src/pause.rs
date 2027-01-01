@@ -9,6 +9,7 @@ pub enum PauseAction {
     Benchmark,
     Graphics,
     Audio,
+    Settings,
     Camera,
     Fullscreen,
     Quit,
@@ -25,6 +26,8 @@ pub struct PauseMenu {
     pub monitor: MonitorMode,
     pub camera: String,
     pub fullscreen: Option<bool>,
+    /// Whether every other setting can be reached from here.
+    pub settings: bool,
     pub benchmark: Option<[String; 2]>,
 }
 
@@ -36,6 +39,7 @@ impl PauseMenu {
             monitor: monitor.into(),
             camera: "Front".into(),
             fullscreen: Some(false),
+            settings: false,
             benchmark: None,
         }
     }
@@ -48,7 +52,7 @@ impl PauseMenu {
         } else {
             1
         };
-        let count = 7 + usize::from(self.fullscreen.is_some());
+        let count = 7 + usize::from(self.fullscreen.is_some()) + usize::from(self.settings);
         let height = 168. + count.div_ceil(columns) as f32 * 60.;
         let scale = (size.x / (columns as f32 * 340.))
             .min(size.y / (height + 16.))
@@ -81,6 +85,7 @@ impl PauseMenu {
             (Benchmark, "GPU benchmark", None),
             (Graphics, "Graphics", None),
             (Audio, "Audio", None),
+            (Settings, "Settings", None),
             (Camera, "Camera", None),
             (
                 Fullscreen,
@@ -94,7 +99,11 @@ impl PauseMenu {
             (Quit, "Quit", None),
         ]
         .into_iter()
-        .filter(|(action, _, _)| *action != Fullscreen || self.fullscreen.is_some())
+        .filter(|(action, _, _)| match action {
+            Fullscreen => self.fullscreen.is_some(),
+            Settings => self.settings,
+            _ => true,
+        })
         .enumerate()
         .map(|(i, (action, label, checked))| Control {
             action,
@@ -202,6 +211,7 @@ impl PauseMenu {
                 PauseAction::Benchmark => Icon::Play,
                 PauseAction::Graphics => Icon::Display,
                 PauseAction::Audio => Icon::Speaker,
+                PauseAction::Settings => Icon::Settings,
                 PauseAction::Camera => Icon::Camera,
                 PauseAction::Fullscreen if self.fullscreen == Some(true) => Icon::ExitFullscreen,
                 PauseAction::Fullscreen => Icon::Fullscreen,

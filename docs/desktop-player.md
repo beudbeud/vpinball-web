@@ -53,6 +53,11 @@ The command line goes over both and is not saved. A change made in the menu is
 saved in the table's file if that already names the setting, and in
 `settings.json` otherwise.
 
+The pause menu leads to all of them, under Settings, Graphics and Audio. Keys,
+buttons, volumes, the camera and the graphics change at once; the Startup page,
+which holds `launch`, is for the next start. It only shows `rom`, and steps
+through screen numbers but not window areas: write those in the file.
+
 `launch` holds the options of the command line:
 
 | Entry | Value |
@@ -66,6 +71,7 @@ saved in the table's file if that already names the setting, and in
 | `compressTextures` | `true` or `false`; without it, the profile decides |
 | `mipmaps` | `true` or `false`, for smaller copies of the textures; without it, the profile decides |
 | `pup` | `false` leaves out the video of a PuP pack |
+| `grill` | `false` leaves the speaker panel out of the backglass |
 | `rom` | An archive or a folder, relative to the table |
 
 `null` leaves an option at its default. Entries that make no sense are reported
@@ -177,6 +183,11 @@ the table does not model one, and the score is shown in the display window of
 its speaker panel when it has one. Without a value, each opens an ordinary
 window. Wayland compositors ignore window coordinates, so use screen numbers
 there.
+
+`--no-grill` leaves the speaker panel out of the artwork of a `.directb2s` file,
+wherever the backglass is shown: beside the playfield, in its own window or on
+the machine's head. The score goes below the artwork, and is as wide as it in
+the first two.
 
 ### PuP packs
 

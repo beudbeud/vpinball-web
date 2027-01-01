@@ -649,6 +649,66 @@ fn controls_stay_in_bounds_and_reachable_on_small_and_wide_panels() {
 }
 
 #[test]
+fn a_paused_desktop_game_reaches_every_saved_setting() {
+    let mut ui = start();
+    send(&mut ui, "resize", json!({"width":1280,"height":720}));
+    send(&mut ui, "game", Value::Null);
+    send(&mut ui, "togglePause", Value::Null);
+    // Only the desktop player has options for its next start.
+    assert_eq!(ui.dispatch("activate", json!(["settings"])).unwrap(), "");
+
+    ui.state.model.settings["launch"] = json!({
+        "fullscreen": false, "screen": null, "dmd": "512x128+0+0", "backglass": false,
+        "rotate": 270, "profile": "auto", "maxTexture": null, "pup": true, "grill": true,
+        "rom": "my.zip", "compressTextures": null, "mipmaps": null,
+    });
+    send(&mut ui, "resize", json!({"width":1280,"height":720}));
+    send(&mut ui, "activate", json!(["settings"]));
+    assert_eq!(ui.state.screen, Screen::PauseSettings);
+    send(&mut ui, "activate", json!(["tab:launch"]));
+
+    let mut seen = Vec::new();
+    loop {
+        let page = ui.page.as_ref().unwrap();
+        let options = page.nodes.iter().filter(|n| n.id.starts_with("option:"));
+        seen.extend(options.map(|n| (n.id.clone(), n.label.clone(), n.disabled)));
+        if !page.nodes.iter().any(|n| n.id == "next") {
+            break;
+        }
+        send(&mut ui, "activate", json!(["next"]));
+    }
+    for name in ui.state.model.settings["launch"]
+        .as_object()
+        .unwrap()
+        .keys()
+    {
+        assert!(
+            seen.iter().any(|(id, ..)| *id == format!("option:{name}")),
+            "{name}"
+        );
+    }
+    let rom = seen.iter().find(|(id, ..)| id == "option:rom").unwrap();
+    assert!(rom.1.ends_with("my.zip") && rom.2, "a path is only shown");
+
+    for (option, expected) in [
+        ("grill", json!(false)),
+        ("rotate", json!(0)),
+        ("dmd", json!(false)),
+        ("maxTexture", json!(2048)),
+    ] {
+        let effect = ui.state.activate(&format!("option:{option}"), None);
+        assert_eq!(effect[1]["launch"][option], expected, "{option}");
+    }
+    for camera in ["cabinet", "front", "perspective", "overhead"] {
+        ui.state.activate("set:camera", None);
+        assert_eq!(ui.state.model.settings["camera"], camera);
+    }
+    send(&mut ui, "back", Value::Null);
+    assert_eq!(ui.state.screen, Screen::Pause);
+    assert_eq!(ui.state.page().focus, "settings");
+}
+
+#[test]
 fn benchmark_only_runs_from_pause_and_clears_when_leaving() {
     let mut ui = start();
     send(&mut ui, "game", Value::Null);

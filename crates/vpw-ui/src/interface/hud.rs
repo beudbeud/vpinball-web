@@ -11,6 +11,7 @@ pub(super) fn pause(p: &mut Page, m: &Model) {
         .unwrap_or("front")
         .to_uppercase();
     menu.fullscreen = m.fullscreen;
+    menu.settings = super::launch::available(&m.settings);
     menu.benchmark.clone_from(&m.benchmark);
     let size = p.frame.size;
     for control in menu.controls(size) {
@@ -21,6 +22,7 @@ pub(super) fn pause(p: &mut Page, m: &Model) {
             Benchmark => "benchmark",
             Graphics => "graphics",
             Audio => "audio",
+            Settings => "settings",
             Camera => "set:camera",
             Fullscreen => "fullscreen",
             Quit => "quit",

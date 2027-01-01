@@ -84,11 +84,9 @@ impl Graphics {
                     settings["flat"] = Value::Bool(!settings["flat"].as_bool().unwrap_or(false))
                 }
                 "resolution" => {
-                    options.resolution = match options.resolution {
-                        100 => 85,
-                        85 => 70,
-                        70 => 55,
-                        _ => 100,
+                    options.resolution = match options.resolution.div_ceil(10) * 10 {
+                        40 => 100,
+                        higher => higher - 10,
                     }
                 }
                 "adaptive" => options.adaptive ^= true,

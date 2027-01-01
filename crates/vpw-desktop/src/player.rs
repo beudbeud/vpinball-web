@@ -367,6 +367,9 @@ impl Player {
         {
             self.apply_graphics();
         }
+        if previous["environment"] != self.settings.values["environment"] {
+            self.apply_environment();
+        }
         self.apply_volume();
     }
 
@@ -374,6 +377,10 @@ impl Player {
         self.apply_view();
         self.apply_graphics();
         self.apply_volume();
+        self.apply_environment();
+    }
+
+    fn apply_environment(&mut self) {
         let bar = self.settings.values["environment"] == "bar";
         self.renderer
             .set_environment(bar.then_some(BAR_ENVIRONMENT));
@@ -435,7 +442,24 @@ impl Player {
         None
     }
 
+    /// Gives an input to the control that is waiting for one in the settings,
+    /// and says whether there was.
+    fn bind(&mut self, source: &str, input: Value) -> bool {
+        let waiting = |player: &Self| {
+            let page = player.interface.page.as_ref();
+            page.is_some_and(|page| page.capture)
+        };
+        if !waiting(self) {
+            return false;
+        }
+        self.dispatch("bind", json!([source, input]));
+        !waiting(self)
+    }
+
     fn menu_key(&mut self, code: &str, shift: bool) -> Option<Request> {
+        if code != "Escape" && self.bind("keys", json!(code)) {
+            return None;
+        }
         let (kind, data) = match code {
             "Escape" => ("back", Value::Null),
             "KeyP" => ("togglePause", Value::Null),
@@ -468,7 +492,7 @@ impl Player {
                 None => None,
             };
         }
-        if !pressed {
+        if !pressed || self.bind("pad", json!(index)) {
             return None;
         }
         match index {

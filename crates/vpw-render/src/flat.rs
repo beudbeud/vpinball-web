@@ -25,6 +25,7 @@
 //! into an atlas.
 
 mod baked_light;
+mod cells;
 mod resting;
 mod steady_light;
 mod still_layers;
@@ -88,6 +89,43 @@ impl GpuLayer {
     const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
         wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
 
+    /// The parts of it that have light in them.
+    fn filled_parts(
+        self,
+        cells: &cells::Cells,
+        (width, height): (u32, u32),
+    ) -> impl Iterator<Item = Self> {
+        let [left, top, right, bottom] = self.uv;
+        let pixel = |at: f32, size: u32| (at * size as f32).round() as u32;
+        let (x, y) = (pixel(left, width), pixel(top, height));
+        let slot = [x, y, pixel(right, width) - x, pixel(bottom, height) - y];
+        let [screen_left, screen_bottom, screen_right, screen_top] = self.rect;
+        let parts = cells.filled_parts(self.meta[0] as u32, slot);
+        parts.into_iter().map(move |part| {
+            // Parts that touch share an edge to the last bit.
+            let across = |at: u32| (at - slot[0]) as f32 / slot[2] as f32;
+            let down = |at: u32| (at - slot[1]) as f32 / slot[3] as f32;
+            let (from, to) = (across(part[0]), across(part[0] + part[2]));
+            let (high, low) = (down(part[1]), down(part[1] + part[3]));
+            let between = |a: f32, b: f32, share: f32| a * (1.0 - share) + b * share;
+            Self {
+                rect: [
+                    between(screen_left, screen_right, from),
+                    between(screen_top, screen_bottom, low),
+                    between(screen_left, screen_right, to),
+                    between(screen_top, screen_bottom, high),
+                ],
+                uv: [
+                    between(left, right, from),
+                    between(top, bottom, high),
+                    between(left, right, to),
+                    between(top, bottom, low),
+                ],
+                meta: self.meta,
+            }
+        })
+    }
+
     fn level(&self) -> Vec3 {
         let [_, red, green, blue] = self.meta;
         Vec3::new(red, green, blue)
@@ -104,6 +142,15 @@ impl GpuLayer {
             attributes: &Self::ATTRIBUTES,
         }
     }
+}
+
+fn instance_buffer(device: &wgpu::Device, layers: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("vpw-flat-instances"),
+        size: (layers * std::mem::size_of::<GpuLayer>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 /// Everything that exists once the base photograph is taken.
@@ -125,6 +172,7 @@ struct Baked {
     /// Every layer at full, for the photographs to find their slots.
     slots: wgpu::Buffer,
     instances: wgpu::Buffer,
+    cells: cells::Cells,
     steady: steady_light::SteadyLight,
     size: (u32, u32),
     /// The part of the picture with anything in it, in pixels: left, top,
@@ -156,6 +204,8 @@ pub struct Flat {
     blit_pipeline: wgpu::RenderPipeline,
     diff_pipeline: wgpu::RenderPipeline,
     light_pipeline: wgpu::RenderPipeline,
+    /// Finds the parts of the atlas that have light in them.
+    marking_pipeline: wgpu::RenderPipeline,
     /// The static scene's geometry alone, for the depth the photograph keeps.
     depth_only: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
@@ -404,6 +454,12 @@ impl Flat {
         };
         let diff_pipeline = into_slot("vpw-flat-diff", "fs_diff");
         let light_pipeline = into_slot("vpw-flat-light", "fs_light");
+        let marking_pipeline = cells::marking_pipeline(
+            device,
+            &live_pipeline_layout,
+            &shader,
+            ["vs_full", "fs_cell"],
+        );
 
         // The static scene's vertex stage plus a one-line fragment that
         // writes the fragment's own depth into a colour channel. Written to a
@@ -496,6 +552,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             blit_pipeline,
             diff_pipeline,
             light_pipeline,
+            marking_pipeline,
             depth_only,
             sampler,
             samples,
@@ -921,12 +978,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             contents: bytemuck::cast_slice(&slots),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let instances = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vpw-flat-instances"),
-            size: (layers.len().max(1) * std::mem::size_of::<GpuLayer>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let instances = instance_buffer(device, layers.len().max(1));
 
         self.baked = Some(Baked {
             base,
@@ -941,6 +993,7 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             pictured_light: Vec::new(),
             slots,
             instances,
+            cells: cells::Cells::new(device, (w, h), pages),
             steady,
             size: (w, h),
             occupied,
@@ -1350,6 +1403,9 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
 
         if end >= baked.layers.len() {
             self.state = State::Ready;
+            let baked = self.baked.as_mut().expect("baking implies planned");
+            let (atlas, marking) = (&baked.live_bind, &self.marking_pipeline);
+            baked.cells.mark(device, queue, marking, atlas, None);
             log::trace!("flat bake: {} lamp sprites ready", baked.layers.len());
         } else {
             self.state = State::Baking { next: end };
@@ -1502,8 +1558,17 @@ fn fs_keep_depth(in : VsOut) -> @location(0) vec4<f32> {
             self.still_layers
                 .update(device, queue, encoder, &table, pictured_light, &live);
         }
+        baked.cells.receive();
+        let instances: Vec<GpuLayer> = instances
+            .iter()
+            .flat_map(|layer| layer.filled_parts(&baked.cells, baked.size))
+            .collect();
         if !instances.is_empty() {
-            queue.write_buffer(&baked.instances, 0, bytemuck::cast_slice(&instances));
+            let bytes: &[u8] = bytemuck::cast_slice(&instances);
+            if baked.instances.size() < bytes.len() as u64 {
+                baked.instances = instance_buffer(device, instances.len().next_power_of_two());
+            }
+            queue.write_buffer(&baked.instances, 0, bytes);
         }
 
         let (color, resolve) = post.scene_color();

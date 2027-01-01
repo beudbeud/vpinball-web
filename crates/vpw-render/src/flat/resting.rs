@@ -14,10 +14,12 @@
 //! lamp, and as the mean of photographs a fraction of a pixel apart: baked light
 //! is full of detail finer than a pixel.
 
+use super::cells::{Cells, marking_pipeline};
 use super::{Flat, WITHIN_PIXEL, share_of};
 use crate::dynamic::DynamicParts;
 use crate::pipeline::{DEPTH_FORMAT, TablePipeline};
 use crate::scene::GpuFrame;
+use std::ops::Range;
 use vpw_math::{Mat4, Vec2, Vec3};
 
 /// How many frames a piece has to keep still, and how many there are at least
@@ -63,6 +65,12 @@ struct Sprite {
     slot: [u32; 2],
 }
 
+impl Sprite {
+    fn in_atlas(&self) -> [u32; 4] {
+        [self.slot[0], self.slot[1], self.area[2], self.area[3]]
+    }
+}
+
 #[derive(Default)]
 struct Piece {
     looks: Option<Looks>,
@@ -72,8 +80,8 @@ struct Piece {
     sprite: Option<Sprite>,
     /// The pictures of how it looked before, while their slots last.
     earlier: Vec<(Looks, Sprite)>,
-    /// Which of the instances shows it.
-    instance: u32,
+    /// Which of the instances show it.
+    instances: Range<u32>,
     /// A ball is close enough to darken it, which its picture cannot show.
     shadowed: bool,
     /// A light that is off.
@@ -132,6 +140,7 @@ struct Atlas {
     /// The light from behind that `bind` reads.
     transmission: wgpu::TextureView,
     shelves: Shelves,
+    cells: Cells,
     /// Pixels of slots whose piece has changed since.
     wasted: u64,
     blank: bool,
@@ -140,6 +149,7 @@ struct Atlas {
 impl Atlas {
     fn clear(&mut self) {
         self.shelves = Shelves::new(self.shelves.size);
+        self.cells.forget();
         self.wasted = 0;
         self.blank = true;
     }
@@ -153,6 +163,8 @@ pub(crate) struct Resting {
     /// Draws a picture into the sum of the still layers, or only the depth of a
     /// solid piece.
     merging: Option<wgpu::RenderPipeline>,
+    /// Finds the parts of the atlas that have anything in them.
+    marking: Option<wgpu::RenderPipeline>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
@@ -225,17 +237,16 @@ impl Resting {
         };
         let shader = supported(device, samples)
             .then(|| device.create_shader_module(wgpu::include_wgsl!("resting.wgsl")));
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vpw-resting"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
         let make = |stage: &str, targets: &[Option<wgpu::ColorTargetState>]| {
             let shader = shader.as_ref()?;
             Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("vpw-resting"),
-                layout: Some(
-                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("vpw-resting"),
-                        bind_group_layouts: &[Some(&layout)],
-                        immediate_size: 0,
-                    }),
-                ),
+                layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: shader,
                     entry_point: Some("vs_main"),
@@ -286,10 +297,18 @@ impl Resting {
             })
         });
         let merging = make(stage, &into_sum);
+        let marking = shader.as_ref().map(|shader| {
+            let fragment = match kind {
+                Kind::Solid | Kind::SeeThrough => "fs_piece_cell",
+                Kind::Light => "fs_light_cell",
+            };
+            marking_pipeline(device, &pipeline_layout, shader, ["vs_whole", fragment])
+        });
         Self {
             kind,
             pipeline,
             merging,
+            marking,
             layout,
             sampler,
             format,
@@ -464,8 +483,15 @@ impl Resting {
                 pipeline.write_live_frame(queue, &conditions);
                 queue.submit(Some(encoder.finish()));
                 pipeline.write_live_frame(queue, frame);
+                if let Some(marking) = &self.marking {
+                    let slots = taken.iter().map(|(_, sprite)| sprite.in_atlas());
+                    let slots: Vec<[u32; 4]> = slots.collect();
+                    let cells = &mut atlas.cells;
+                    cells.mark(device, queue, marking, &atlas.bind, Some(&slots));
+                }
             }
         }
+        atlas.cells.receive();
         self.write_instances(device, queue, dynamic, size);
     }
 
@@ -478,39 +504,44 @@ impl Resting {
     ) {
         let kind = self.kind;
         let (width, height) = (size.0 as f32, size.1 as f32);
-        let pieces = self.pieces.iter_mut().enumerate();
-        let shown = pieces.filter_map(|(index, piece)| {
-            let sprite = piece.shown_sprite()?;
-            Some((&mut piece.instance, sprite, kind.fade(dynamic, index)))
-        });
-        let sprites: Vec<GpuSprite> = (0..)
-            .zip(shown)
-            .map(|(number, (instance, Sprite { area, slot }, fade))| {
-                *instance = number;
-                let [x, y, w, h] = area;
+        let Some(atlas) = &self.atlas else { return };
+        let mut sprites: Vec<GpuSprite> = Vec::new();
+        for (index, piece) in self.pieces.iter_mut().enumerate() {
+            let Some(sprite) = piece.shown_sprite() else {
+                continue;
+            };
+            let Sprite { area, slot } = sprite;
+            let offset = [0, 1].map(|axis| slot[axis] as i32 - area[axis] as i32);
+            let fade = kind.fade(dynamic, index);
+            let first = sprites.len() as u32;
+            let parts = atlas.cells.filled_parts(0, sprite.in_atlas());
+            sprites.extend(parts.into_iter().map(|[x, y, w, h]| {
+                let (x, y) = (x as i32 - offset[0], y as i32 - offset[1]);
+                let (right, bottom) = (x + w as i32, y + h as i32);
                 GpuSprite {
                     rect: [
                         x as f32 / width * 2.0 - 1.0,
                         1.0 - y as f32 / height * 2.0,
-                        (x + w) as f32 / width * 2.0 - 1.0,
-                        1.0 - (y + h) as f32 / height * 2.0,
+                        right as f32 / width * 2.0 - 1.0,
+                        1.0 - bottom as f32 / height * 2.0,
                     ],
-                    offset: [slot[0] as i32 - x as i32, slot[1] as i32 - y as i32],
+                    offset,
                     fade,
                 }
-            })
-            .collect();
+            }));
+            piece.instances = first..sprites.len() as u32;
+        }
         self.sprites = sprites.len() as u32;
         if sprites.is_empty() {
             return;
         }
         let bytes: &[u8] = bytemuck::cast_slice(&sprites);
-        let needed = (self.pieces.len() * std::mem::size_of::<GpuSprite>()) as u64;
+        let needed = bytes.len() as u64;
         let buffer = match &mut self.instances {
             Some(buffer) if buffer.size() >= needed => buffer,
             instances => instances.insert(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vpw-resting-instances"),
-                size: needed,
+                size: needed.next_power_of_two(),
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })),
@@ -535,10 +566,10 @@ impl Resting {
 
     /// The same in any order, in as few draws as it takes.
     pub fn add_pieces(&self, pass: &mut wgpu::RenderPass<'_>, pieces: impl Iterator<Item = usize>) {
-        let mut instances: Vec<u32> = pieces.map(|piece| self.pieces[piece].instance).collect();
-        instances.sort_unstable();
-        let runs = instances.chunk_by(|a, b| a + 1 == *b);
-        let runs = runs.map(|run| run[0]..run[run.len() - 1] + 1);
+        let mut instances: Vec<Range<u32>> = self.instances_of(pieces).collect();
+        instances.sort_unstable_by_key(|range| range.start);
+        let runs = instances.chunk_by(|a, b| a.end == b.start);
+        let runs = runs.map(|run| run[0].start..run[run.len() - 1].end);
         self.draw_instances(pass, &self.pipeline, runs);
     }
 
@@ -554,16 +585,15 @@ impl Resting {
     fn instances_of(
         &self,
         pieces: impl Iterator<Item = usize>,
-    ) -> impl Iterator<Item = std::ops::Range<u32>> {
-        let instances = pieces.map(|piece| self.pieces[piece].instance);
-        instances.map(|instance| instance..instance + 1)
+    ) -> impl Iterator<Item = Range<u32>> {
+        pieces.map(|piece| self.pieces[piece].instances.clone())
     }
 
     fn draw_instances(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         pipeline: &Option<wgpu::RenderPipeline>,
-        ranges: impl Iterator<Item = std::ops::Range<u32>>,
+        ranges: impl Iterator<Item = Range<u32>>,
     ) {
         let (Some(pipeline), Some(atlas), Some(instances)) =
             (pipeline, &self.atlas, &self.instances)
@@ -656,6 +686,7 @@ impl Resting {
             bind,
             transmission: transmission.clone(),
             shelves: Shelves::new(room),
+            cells: Cells::new(device, room, 1),
             wasted: 0,
             blank: true,
         }

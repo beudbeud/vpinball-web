@@ -93,6 +93,33 @@ fn fs_layer(in : LayerOut) -> @location(0) vec4<f32> {
     return vec4<f32>(c.rgb * in.scale, 1.0);
 }
 
+// Which cells of the atlas have any light in them, the pages side by side. See
+// `flat/cells.rs`.
+const CELL : i32 = 16;
+// Less than this is not seen, even on black.
+const FAINT : f32 = 0.0005;
+
+@fragment
+fn fs_cell(in : VsOut) -> @location(0) vec4<f32> {
+    let page_size = vec2<i32>(textureDimensions(atlas));
+    let across = (page_size.x + CELL - 1) / CELL;
+    let at = vec2<i32>(in.clip.xy);
+    let page = at.x / across;
+    // The filter of a sprite that is stretched reaches one pixel further.
+    let corner = vec2<i32>(at.x % across, at.y) * CELL;
+    let first = max(corner - 1, vec2<i32>(0));
+    let end = min(corner + CELL + 1, page_size);
+    for (var y = first.y; y < end.y; y++) {
+        for (var x = first.x; x < end.x; x++) {
+            let light = textureLoad(atlas, vec2<i32>(x, y), page, 0).rgb;
+            if (any(abs(light) > vec3<f32>(FAINT))) {
+                return vec4<f32>(1.0);
+            }
+        }
+    }
+    return vec4<f32>(0.0);
+}
+
 // ---- the bake --------------------------------------------------------------
 
 // Bindings 4-6, not 0-3: the live half above already claims those, and two
